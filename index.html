@@ -1,0 +1,3006 @@
+import React, { useState, useMemo, createContext, useContext } from 'react';
+import {
+  ShieldCheck,
+  Users,
+  BookOpen,
+  Calendar,
+  CreditCard,
+  Bell,
+  LogOut,
+  Menu,
+  X,
+  QrCode,
+  ScanFace,
+  ClipboardCheck,
+  Clock,
+  AlertTriangle,
+  CheckCircle2,
+  Plus,
+  Search,
+  FileText,
+  Award,
+  GraduationCap,
+  Building2,
+  UserCheck,
+  Lock,
+  ChevronRight,
+  TrendingUp,
+  Wallet,
+  Sparkles,
+  Info,
+  Check,
+  XCircle,
+  UserPlus,
+  Layers,
+  Database,
+  Activity,
+  ImagePlus,
+} from 'lucide-react';
+import {
+  ResponsiveContainer,
+  AreaChart,
+  Area,
+  BarChart,
+  Bar,
+  XAxis,
+  YAxis,
+  CartesianGrid,
+  Tooltip,
+  PieChart,
+  Pie,
+  Cell,
+} from 'recharts';
+
+/* ============================================================================
+ * 1. ARSITEKTUR TIPE DATA & HAK AKSES (RBAC)
+ * ============================================================================
+ * Catatan Pengembangan Backend (Full-Stack Blueprint):
+ * - Database    : PostgreSQL + Prisma ORM (Tabel: users, roles, santri, asatidz,
+ *                 perizinan, absensi, hafalan, nilai, tagihan, pengumuman, audit_logs)
+ * - API Layer   : Next.js Route Handlers / Express + tRPC dengan Zod Validation
+ * - Auth & RBAC : JWT HttpOnly Cookie + Middleware RBAC per endpoint
+ * - Keamanan    : Enkripsi PII, Audit Trail wajib untuk verifikasi manual &
+ *                 persetujuan eksplisit sebelum aktivasi biometrik produksi.
+ */
+
+type RoleId = 'pengasuh' | 'wali' | 'santri' | 'pengurus' | 'asatidz';
+
+type Permission =
+  | 'view_global_stats'
+  | 'monitor_all'
+  | 'approve_policy'
+  | 'view_child_progress'
+  | 'request_izin'
+  | 'view_own_schedule'
+  | 'submit_hafalan_note'
+  | 'manage_santri'
+  | 'verify_izin_gate'
+  | 'manage_finance'
+  | 'manage_announcements'
+  | 'manage_classes'
+  | 'input_absensi'
+  | 'input_nilai'
+  | 'input_hafalan';
+
+interface RoleConfig {
+  id: RoleId;
+  label: string;
+  shortLabel: string;
+  userName: string;
+  userTitle: string;
+  description: string;
+  permissions: Permission[];
+  menus: { id: string; label: string; icon: React.ComponentType<{ className?: string }> }[];
+}
+
+interface Santri {
+  id: string;
+  nis: string;
+  nama: string;
+  kamar: string;
+  kelas: string;
+  wali: string;
+  status: 'Aktif' | 'Izin Keluar' | 'Sakit';
+  hafalanJuz: number;
+  rataNilai: number;
+  poinDisiplin: number;
+  kehadiranPersen: number;
+}
+
+interface IzinRecord {
+  id: string;
+  santriId: string;
+  santriNama: string;
+  nis: string;
+  jenis: 'Pulang' | 'Keluar Sementara' | 'Berobat';
+  alasan: string;
+  status: 'Menunggu' | 'Disetujui' | 'Sedang Keluar' | 'Kembali Tepat Waktu' | 'Terlambat' | 'Ditolak';
+  metodeKeluar?: 'QR Code' | 'Face Recognition (Simulasi)' | 'Verifikasi Manual';
+  metodeKembali?: 'QR Code' | 'Face Recognition (Simulasi)' | 'Verifikasi Manual';
+  waktuKeluar?: string;
+  batasKembali: string;
+  waktuKembaliAktual?: string;
+  petugasVerifikasi?: string;
+  alasanManual?: string;
+  keterlambatanMenit?: number;
+}
+
+interface HafalanRecord {
+  id: string;
+  santriId: string;
+  santriNama: string;
+  tanggal: string;
+  surat: string;
+  ayat: string;
+  juz: number;
+  predikat: 'Mumtaz' | 'Jayyid Jiddan' | 'Jayyid' | 'Perlu Murajaah';
+  ustadz: string;
+  catatan: string;
+}
+
+interface NilaiRecord {
+  id: string;
+  santriId: string;
+  santriNama: string;
+  mapel: string;
+  kategori: 'Diniyah' | 'Formal' | 'Tahfidz';
+  nilaiTugas: number;
+  nilaiUjian: number;
+  nilaiAkhir: number;
+  semester: string;
+}
+
+interface AbsensiRecord {
+  id: string;
+  santriId: string;
+  santriNama: string;
+  kelas: string;
+  tanggal: string;
+  status: 'Hadir' | 'Izin' | 'Sakit' | 'Alpha';
+}
+
+interface TagihanRecord {
+  id: string;
+  santriId: string;
+  santriNama: string;
+  bulan: string;
+  komponen: string;
+  nominal: number;
+  status: 'Lunas' | 'Belum Lunas' | 'Menunggu Verifikasi';
+  tanggalBayar?: string;
+}
+
+interface Pengumuman {
+  id: string;
+  judul: string;
+  isi: string;
+  kategori: 'Umum' | 'Akademik' | 'Keamanan' | 'Keuangan';
+  tanggal: string;
+  penulis: string;
+  target: string;
+}
+
+interface KebijakanItem {
+  id: string;
+  judul: string;
+  unit: string;
+  tanggal: string;
+  status: 'Aktif' | 'Menunggu Persetujuan' | 'Revisi';
+  ringkasan: string;
+}
+
+interface ToastMessage {
+  id: number;
+  type: 'success' | 'info' | 'warning';
+  text: string;
+}
+
+/* ============================================================================
+ * 2. KONFIGURASI HAK AKSES (RBAC) LIMA PORTAL
+ * ============================================================================ */
+
+const ROLE_CONFIGS: Record<RoleId, RoleConfig> = {
+  pengasuh: {
+    id: 'pengasuh',
+    label: 'Dewan Pengasuh',
+    shortLabel: 'Pengasuh',
+    userName: 'KH. Ahmad Syafi’i, M.A.',
+    userTitle: 'Pengasuh Pondok Pesantren',
+    description: 'Statistik menyeluruh, monitoring unit, laporan terpadu, dan pengawasan kebijakan.',
+    permissions: ['view_global_stats', 'monitor_all', 'approve_policy'],
+    menus: [
+      { id: 'dashboard', label: 'Dashboard Utama', icon: Activity },
+      { id: 'monitoring', label: 'Monitoring Terpadu', icon: Users },
+      { id: 'laporan', label: 'Laporan Strategis', icon: FileText },
+      { id: 'kebijakan', label: 'Kebijakan & Arsitektur', icon: ShieldCheck },
+    ],
+  },
+  wali: {
+    id: 'wali',
+    label: 'Wali Santri',
+    shortLabel: 'Wali Santri',
+    userName: 'Bapak H. Hendra Wijaya',
+    userTitle: 'Wali dari Ahmad Fauzan (Kelas 2 Aliyah)',
+    description: 'Pantau perkembangan, hafalan, absensi, tagihan syahriah, dan pengajuan izin pulang.',
+    permissions: ['view_child_progress', 'request_izin'],
+    menus: [
+      { id: 'dashboard', label: 'Ringkasan Anak', icon: Sparkles },
+      { id: 'akademik', label: 'Hafalan & Nilai', icon: BookOpen },
+      { id: 'keuangan', label: 'Tagihan & Bayar', icon: CreditCard },
+      { id: 'perizinan', label: 'Pengajuan Izin', icon: ClipboardCheck },
+      { id: 'pengumuman', label: 'Pengumuman', icon: Bell },
+    ],
+  },
+  santri: {
+    id: 'santri',
+    label: 'Portal Santri',
+    shortLabel: 'Santri',
+    userName: 'Ahmad Fauzan',
+    userTitle: 'NIS 20240101 • Kamar Al-Farabi 02',
+    description: 'Jadwal harian pesantren, raport nilai, catatan setoran hafalan, dan riwayat kegiatan.',
+    permissions: ['view_own_schedule', 'submit_hafalan_note'],
+    menus: [
+      { id: 'dashboard', label: 'Beranda Santri', icon: GraduationCap },
+      { id: 'jadwal', label: 'Jadwal Harian', icon: Calendar },
+      { id: 'raport', label: 'Nilai & Hafalan', icon: Award },
+      { id: 'riwayat', label: 'Riwayat & Info', icon: Bell },
+    ],
+  },
+  pengurus: {
+    id: 'pengurus',
+    label: 'Pengurus Pesantren',
+    shortLabel: 'Pengurus',
+    userName: 'Ust. Muhammad Ilham',
+    userTitle: 'Kepala Kesekretariatan & Keamanan',
+    description: 'Administrasi santri, perizinan gerbang 3-verifikasi, kedisiplinan, keuangan, dan pengumuman.',
+    permissions: ['manage_santri', 'verify_izin_gate', 'manage_finance', 'manage_announcements'],
+    menus: [
+      { id: 'dashboard', label: 'Operasional Harian', icon: Building2 },
+      { id: 'santri', label: 'Data & PSB Santri', icon: Users },
+      { id: 'perizinan', label: 'Keamanan & Perizinan', icon: ShieldCheck },
+      { id: 'keuangan', label: 'Keuangan Syahriah', icon: Wallet },
+      { id: 'pengumuman', label: 'Kelola Pengumuman', icon: Bell },
+    ],
+  },
+  asatidz: {
+    id: 'asatidz',
+    label: 'Portal Asatidz',
+    shortLabel: 'Asatidz',
+    userName: 'Ust. Abdurrahman, Lc.',
+    userTitle: 'Musyrif Tahfidz & Pengajar Fiqih',
+    description: 'Kelola kelas, absensi harian santri, input nilai diniyah, setoran hafalan, dan laporan ajar.',
+    permissions: ['manage_classes', 'input_absensi', 'input_nilai', 'input_hafalan'],
+    menus: [
+      { id: 'dashboard', label: 'Ringkasan Kelas', icon: BookOpen },
+      { id: 'absensi', label: 'Absensi Santri', icon: UserCheck },
+      { id: 'nilai', label: 'Input Nilai', icon: Award },
+      { id: 'hafalan', label: 'Kelola Hafalan', icon: Sparkles },
+      { id: 'laporan', label: 'Laporan Ajar', icon: FileText },
+    ],
+  },
+};
+
+/* ============================================================================
+ * 3. DATA SIMULASI TERPADU (FIKTIF - BUKAN DATA SANTRI ASLI)
+ * ============================================================================ */
+
+const INITIAL_SANTRI: Santri[] = [
+  {
+    id: 's1',
+    nis: '20240101',
+    nama: 'Ahmad Fauzan',
+    kamar: 'Al-Farabi 02',
+    kelas: '2 Aliyah A',
+    wali: 'H. Hendra Wijaya',
+    status: 'Aktif',
+    hafalanJuz: 12,
+    rataNilai: 91.5,
+    poinDisiplin: 98,
+    kehadiranPersen: 97,
+  },
+  {
+    id: 's2',
+    nis: '20240102',
+    nama: 'Muhammad Rizki Pratama',
+    kamar: 'Al-Ghazali 05',
+    kelas: '2 Aliyah A',
+    wali: 'Bapak Sulaiman',
+    status: 'Izin Keluar',
+    hafalanJuz: 9,
+    rataNilai: 86.0,
+    poinDisiplin: 92,
+    kehadiranPersen: 94,
+  },
+  {
+    id: 's3',
+    nis: '20240103',
+    nama: 'Naufal Hakim',
+    kamar: 'Ibnu Sina 01',
+    kelas: '1 Aliyah B',
+    wali: 'Ibu Siti Rahmawati',
+    status: 'Aktif',
+    hafalanJuz: 7,
+    rataNilai: 88.5,
+    poinDisiplin: 95,
+    kehadiranPersen: 96,
+  },
+  {
+    id: 's4',
+    nis: '20240104',
+    nama: 'Zaidan Al-Mubarok',
+    kamar: 'Al-Farabi 02',
+    kelas: '3 Tsanawiyah A',
+    wali: 'Bapak Nuruddin',
+    status: 'Aktif',
+    hafalanJuz: 15,
+    rataNilai: 94.0,
+    poinDisiplin: 100,
+    kehadiranPersen: 99,
+  },
+  {
+    id: 's5',
+    nis: '20240105',
+    nama: 'Fathurrahman Yusuf',
+    kamar: 'Al-Kindi 03',
+    kelas: '2 Aliyah A',
+    wali: 'Bapak Ridwan',
+    status: 'Sakit',
+    hafalanJuz: 6,
+    rataNilai: 83.0,
+    poinDisiplin: 90,
+    kehadiranPersen: 89,
+  },
+];
+
+const INITIAL_IZIN: IzinRecord[] = [
+  {
+    id: 'IZN-2026-001',
+    santriId: 's2',
+    santriNama: 'Muhammad Rizki Pratama',
+    nis: '20240102',
+    jenis: 'Pulang',
+    alasan: 'Menghadiri walimatul ursy kakak kandung di Jakarta Pusat',
+    status: 'Sedang Keluar',
+    metodeKeluar: 'QR Code',
+    waktuKeluar: '2026-11-30 08:15',
+    batasKembali: '2026-12-01 17:00',
+    petugasVerifikasi: 'Ust. Ilham (Pos Gerbang Utama)',
+  },
+  {
+    id: 'IZN-2026-002',
+    santriId: 's1',
+    santriNama: 'Ahmad Fauzan',
+    nis: '20240101',
+    jenis: 'Keluar Sementara',
+    alasan: 'Kontrol kesehatan gigi bersama wali santri',
+    status: 'Menunggu',
+    batasKembali: '2026-12-02 16:00',
+  },
+  {
+    id: 'IZN-2026-003',
+    santriId: 's3',
+    santriNama: 'Naufal Hakim',
+    nis: '20240103',
+    jenis: 'Pulang',
+    alasan: 'Keperluan administrasi KTP & KK keluarga',
+    status: 'Terlambat',
+    metodeKeluar: 'Face Recognition (Simulasi)',
+    metodeKembali: 'Verifikasi Manual',
+    waktuKeluar: '2026-11-27 14:00',
+    batasKembali: '2026-11-29 17:00',
+    waktuKembaliAktual: '2026-11-29 18:25',
+    petugasVerifikasi: 'Ust. Farhan (Shift Sore)',
+    alasanManual: 'Kartu QR santri tertinggal di rumah, diverifikasi KTP wali',
+    keterlambatanMenit: 85,
+  },
+];
+
+const INITIAL_HAFALAN: HafalanRecord[] = [
+  {
+    id: 'h1',
+    santriId: 's1',
+    santriNama: 'Ahmad Fauzan',
+    tanggal: '2026-12-01',
+    surat: 'QS. Yusuf',
+    ayat: '1 - 20',
+    juz: 12,
+    predikat: 'Mumtaz',
+    ustadz: 'Ust. Abdurrahman, Lc.',
+    catatan: 'Tajwid dan makhraj sangat baik, lancar tanpa teguran.',
+  },
+  {
+    id: 'h2',
+    santriId: 's1',
+    santriNama: 'Ahmad Fauzan',
+    tanggal: '2026-11-29',
+    surat: 'QS. Hud',
+    ayat: '100 - 123',
+    juz: 12,
+    predikat: 'Jayyid Jiddan',
+    ustadz: 'Ust. Abdurrahman, Lc.',
+    catatan: 'Perhatikan mad wajib muttasil pada ayat 114.',
+  },
+  {
+    id: 'h3',
+    santriId: 's4',
+    santriNama: 'Zaidan Al-Mubarok',
+    tanggal: '2026-12-01',
+    surat: 'QS. Al-Isra',
+    ayat: '1 - 30',
+    juz: 15,
+    predikat: 'Mumtaz',
+    ustadz: 'Ust. Abdurrahman, Lc.',
+    catatan: 'Siap mengikuti tasmi’ 5 juz akhir bulan.',
+  },
+];
+
+const INITIAL_NILAI: NilaiRecord[] = [
+  { id: 'n1', santriId: 's1', santriNama: 'Ahmad Fauzan', mapel: 'Fiqih (Fathul Qarib)', kategori: 'Diniyah', nilaiTugas: 92, nilaiUjian: 94, nilaiAkhir: 93, semester: 'Ganjil 2026/2027' },
+  { id: 'n2', santriId: 's1', santriNama: 'Ahmad Fauzan', mapel: 'Nahwu (Alfiyah Ibnu Malik)', kategori: 'Diniyah', nilaiTugas: 88, nilaiUjian: 90, nilaiAkhir: 89, semester: 'Ganjil 2026/2027' },
+  { id: 'n3', santriId: 's1', santriNama: 'Ahmad Fauzan', mapel: 'Tahfidzul Qur’an', kategori: 'Tahfidz', nilaiTugas: 95, nilaiUjian: 96, nilaiAkhir: 96, semester: 'Ganjil 2026/2027' },
+  { id: 'n4', santriId: 's1', santriNama: 'Ahmad Fauzan', mapel: 'Matematika & Sains', kategori: 'Formal', nilaiTugas: 87, nilaiUjian: 89, nilaiAkhir: 88, semester: 'Ganjil 2026/2027' },
+  { id: 'n5', santriId: 's2', santriNama: 'Muhammad Rizki Pratama', mapel: 'Fiqih (Fathul Qarib)', kategori: 'Diniyah', nilaiTugas: 85, nilaiUjian: 87, nilaiAkhir: 86, semester: 'Ganjil 2026/2027' },
+];
+
+const INITIAL_ABSENSI: AbsensiRecord[] = [
+  { id: 'a1', santriId: 's1', santriNama: 'Ahmad Fauzan', kelas: '2 Aliyah A', tanggal: '2026-12-01', status: 'Hadir' },
+  { id: 'a2', santriId: 's2', santriNama: 'Muhammad Rizki Pratama', kelas: '2 Aliyah A', tanggal: '2026-12-01', status: 'Izin' },
+  { id: 'a3', santriId: 's3', santriNama: 'Naufal Hakim', kelas: '1 Aliyah B', tanggal: '2026-12-01', status: 'Hadir' },
+  { id: 'a4', santriId: 's4', santriNama: 'Zaidan Al-Mubarok', kelas: '3 Tsanawiyah A', tanggal: '2026-12-01', status: 'Hadir' },
+  { id: 'a5', santriId: 's5', santriNama: 'Fathurrahman Yusuf', kelas: '2 Aliyah A', tanggal: '2026-12-01', status: 'Sakit' },
+];
+
+const INITIAL_TAGIHAN: TagihanRecord[] = [
+  { id: 'INV-2612-01', santriId: 's1', santriNama: 'Ahmad Fauzan', bulan: 'Desember 2026', komponen: 'Syahriah + Makan + Asrama', nominal: 1250000, status: 'Belum Lunas' },
+  { id: 'INV-2611-01', santriId: 's1', santriNama: 'Ahmad Fauzan', bulan: 'November 2026', komponen: 'Syahriah + Makan + Asrama', nominal: 1250000, status: 'Lunas', tanggalBayar: '2026-11-05' },
+  { id: 'INV-2612-02', santriId: 's2', santriNama: 'Muhammad Rizki Pratama', bulan: 'Desember 2026', komponen: 'Syahriah + Makan + Asrama', nominal: 1250000, status: 'Menunggu Verifikasi', tanggalBayar: '2026-12-01' },
+  { id: 'INV-2612-03', santriId: 's3', santriNama: 'Naufal Hakim', bulan: 'Desember 2026', komponen: 'Syahriah + Makan + Asrama', nominal: 1250000, status: 'Lunas', tanggalBayar: '2026-12-01' },
+];
+
+const INITIAL_PENGUMUMAN: Pengumuman[] = [
+  {
+    id: 'p1',
+    judul: 'Jadwal Penilaian Akhir Semester (PAS) Ganjil 1448 H / 2026 M',
+    isi: 'Ujian lisan kitab kuning dimulai 10 Desember 2026, dilanjutkan ujian tulis madrasah pada 14-19 Desember 2026. Mohon wali santri mendoakan kelancaran ananda.',
+    kategori: 'Akademik',
+    tanggal: '2026-12-01',
+    penulis: 'Bagian Pendidikan & Pengajaran',
+    target: 'Semua Pengguna',
+  },
+  {
+    id: 'p2',
+    judul: 'Penerapan Verifikasi Gerbang Digital & Prosedur Perizinan Pulang',
+    isi: 'Mulai bulan ini, seluruh santri yang keluar-masuk pesantren wajib melalui verifikasi QR Code atau verifikasi petugas gerbang. Fitur biometrik masih dalam tahap uji coba simulasi.',
+    kategori: 'Keamanan',
+    tanggal: '2026-11-28',
+    penulis: 'Bagian Keamanan & Kesekretariatan',
+    target: 'Wali Santri & Pengurus',
+  },
+  {
+    id: 'p3',
+    judul: 'Khataman Al-Qur’an & Pengajian Bulanan Wali Santri',
+    isi: 'Mengundang seluruh wali santri hadir pada Ahad, 13 Desember 2026 pukul 08.00 WIB di Masjid Jami’ Al-Hikam Kemayoran.',
+    kategori: 'Umum',
+    tanggal: '2026-11-25',
+    penulis: 'Dewan Pengasuh',
+    target: 'Wali Santri',
+  },
+];
+
+const INITIAL_KEBIJAKAN: KebijakanItem[] = [
+  {
+    id: 'k1',
+    judul: 'Standar Operasional Perizinan Santri 3-Lapis & Audit Log',
+    unit: 'Keamanan & IT',
+    tanggal: '2026-11-28',
+    status: 'Aktif',
+    ringkasan: 'Mewajibkan pencatatan waktu keluar, batas kembali, dan alasan manual jika QR tidak terbaca. Biometrik diblokir hingga persetujuan wali & audit privasi selesai.',
+  },
+  {
+    id: 'k2',
+    judul: 'Penyesuaian Target Tahfidz Kelas Aliyah (Minimal 3 Juz/Tahun)',
+    unit: 'Bidang Tahfidz',
+    tanggal: '2026-12-01',
+    status: 'Menunggu Persetujuan',
+    ringkasan: 'Menambah sesi murajaah bakda Maghrib 30 menit dengan pendampingan musyrif kamar.',
+  },
+  {
+    id: 'k3',
+    judul: 'Subsidi Beasiswa Yatim & Santri Berprestasi Semester Genap',
+    unit: 'Bendahara Pesantren',
+    tanggal: '2026-11-29',
+    status: 'Menunggu Persetujuan',
+    ringkasan: 'Alokasi dana infaq operasional untuk keringanan 50%-100% syahriah bagi 25 santri terpilih.',
+  },
+];
+
+const JADWAL_HARIAN_SANTRI = [
+  { waktu: '04:00 - 05:15', kegiatan: 'Qiyamul Lail, Shalat Subuh Berjamaah & Wirid', lokasi: 'Masjid Al-Hikam', kategori: 'Ibadah' },
+  { waktu: '05:15 - 06:30', kegiatan: 'Setoran Tahfidz Al-Qur’an (Halaqah Pagi)', lokasi: 'Serambi Masjid', kategori: 'Tahfidz' },
+  { waktu: '07:15 - 12:30', kegiatan: 'Pembelajaran Madrasah Formal & Diniyah', lokasi: 'Gedung Al-Khawarizmi', kategori: 'Akademik' },
+  { waktu: '12:30 - 14:30', kegiatan: 'Shalat Dzuhur, Makan Siang & Istirahat (Qailulah)', lokasi: 'Asrama & Dapur', kategori: 'Harian' },
+  { waktu: '15:30 - 17:00', kegiatan: 'Kajian Kitab Kuning (Fiqih & Nahwu)', lokasi: 'Aula Utama', kategori: 'Diniyah' },
+  { waktu: '18:00 - 20:00', kegiatan: 'Shalat Maghrib, Murajaah, Shalat Isya Berjamaah', lokasi: 'Masjid Al-Hikam', kategori: 'Ibadah' },
+  { waktu: '20:00 - 21:30', kegiatan: 'Belajar Malam Terbimbing (Muthala’ah)', lokasi: 'Ruang Kelas / Asrama', kategori: 'Akademik' },
+];
+
+const CHART_KEUANGAN = [
+  { bulan: 'Jul', pemasukan: 285, pengeluaran: 210 },
+  { bulan: 'Agu', pemasukan: 298, pengeluaran: 225 },
+  { bulan: 'Sep', pemasukan: 310, pengeluaran: 218 },
+  { bulan: 'Okt', pemasukan: 305, pengeluaran: 230 },
+  { bulan: 'Nov', pemasukan: 324, pengeluaran: 242 },
+  { bulan: 'Des', pemasukan: 278, pengeluaran: 195 },
+];
+
+const CHART_HAFALAN_UNIT = [
+  { unit: 'Tsanawiyah', rataJuz: 6.4 },
+  { unit: 'Aliyah', rataJuz: 11.8 },
+  { unit: 'Takhassus', rataJuz: 21.5 },
+];
+
+/* ============================================================================
+ * 4. CONTEXT STATE TERPADU (SIMULASI FULL-STACK STORE)
+ * ============================================================================ */
+
+interface PortalContextType {
+  role: RoleId | null;
+  setRole: (role: RoleId | null) => void;
+  activeTab: string;
+  setActiveTab: (tab: string) => void;
+  santriList: Santri[];
+  addSantri: (s: Omit<Santri, 'id'>) => void;
+  izinList: IzinRecord[];
+  createIzinRequest: (req: { santriId: string; jenis: IzinRecord['jenis']; alasan: string; batasKembali: string }) => void;
+  processIzinVerification: (
+    izinId: string,
+    action: 'keluar' | 'kembali' | 'tolak',
+    metode?: 'QR Code' | 'Face Recognition (Simulasi)' | 'Verifikasi Manual',
+    petugas?: string,
+    alasanManual?: string
+  ) => void;
+  hafalanList: HafalanRecord[];
+  addHafalan: (h: Omit<HafalanRecord, 'id'>) => void;
+  nilaiList: NilaiRecord[];
+  addNilai: (n: Omit<NilaiRecord, 'id' | 'nilaiAkhir'>) => void;
+  absensiList: AbsensiRecord[];
+  updateAbsensi: (santriId: string, status: AbsensiRecord['status']) => void;
+  tagihanList: TagihanRecord[];
+  updateTagihanStatus: (id: string, status: TagihanRecord['status']) => void;
+  pengumumanList: Pengumuman[];
+  addPengumuman: (p: Omit<Pengumuman, 'id' | 'tanggal'>) => void;
+  kebijakanList: KebijakanItem[];
+  updateKebijakanStatus: (id: string, status: KebijakanItem['status']) => void;
+  customLogoUrl: string | null;
+  setCustomLogoUrl: (url: string | null) => void;
+  openLogoModal: () => void;
+  notify: (text: string, type?: ToastMessage['type']) => void;
+}
+
+const PortalContext = createContext<PortalContextType | null>(null);
+
+const usePortal = () => {
+  const ctx = useContext(PortalContext);
+  if (!ctx) throw new Error('usePortal harus digunakan di dalam PortalProvider');
+  return ctx;
+};
+
+/* ============================================================================
+ * 5. KOMPONEN VISUAL & ORNAMEN GEOMETRIS ISLAMI
+ * ============================================================================ */
+
+const IslamicGeometricPattern: React.FC<{ opacity?: number; color?: string }> = ({
+  opacity = 0.08,
+  color = '#D4AF37',
+}) => (
+  <svg
+    className="pointer-events-none absolute inset-0 h-full w-full"
+    xmlns="http://www.w3.org/2000/svg"
+    style={{ opacity }}
+  >
+    <defs>
+      <pattern id="islamic-star-pattern" width="60" height="60" patternUnits="userSpaceOnUse">
+        <path
+          d="M30 4 L37 23 L56 30 L37 37 L30 56 L23 37 L4 30 L23 23 Z"
+          fill="none"
+          stroke={color}
+          strokeWidth="1"
+        />
+        <rect
+          x="18"
+          y="18"
+          width="24"
+          height="24"
+          fill="none"
+          stroke={color}
+          strokeWidth="0.8"
+          transform="rotate(45 30 30)"
+        />
+        <circle cx="30" cy="30" r="3" fill={color} />
+      </pattern>
+    </defs>
+    <rect width="100%" height="100%" fill="url(#islamic-star-pattern)" />
+  </svg>
+);
+
+const AlHikamLogo: React.FC<{ size?: 'sm' | 'md' | 'lg' }> = ({ size = 'md' }) => {
+  const { customLogoUrl, openLogoModal } = usePortal();
+  const dim = size === 'sm' ? 'h-11 w-11' : size === 'lg' ? 'h-16 w-16' : 'h-12 w-12';
+
+  return (
+    <button
+      type="button"
+      onClick={openLogoModal}
+      title="Klik untuk memasang atau mengganti logo"
+      className={`${dim} group relative flex shrink-0 cursor-pointer items-center justify-center overflow-hidden rounded-2xl border-2 border-[#D4AF37] bg-gradient-to-br from-[#0B3D2E] via-[#115E46] to-[#072B20] p-1.5 shadow-md transition-transform duration-200 hover:scale-105 focus:outline-none focus:ring-2 focus:ring-[#E5C158]`}
+    >
+      {customLogoUrl ? (
+        <img
+          src={customLogoUrl}
+          alt="Logo Pesantren Al-Hikam Kemayoran"
+          className="h-full w-full object-contain"
+        />
+      ) : (
+        <svg
+          viewBox="0 0 64 64"
+          className="h-full w-full"
+          xmlns="http://www.w3.org/2000/svg"
+          role="img"
+          aria-label="Logo Bawaan Pesantren Al-Hikam"
+        >
+          {/* Ornamen Bintang Rub el Hizb Islami */}
+          <rect
+            x="14"
+            y="14"
+            width="36"
+            height="36"
+            rx="4"
+            fill="none"
+            stroke="#D4AF37"
+            strokeWidth="2.4"
+          />
+          <rect
+            x="14"
+            y="14"
+            width="36"
+            height="36"
+            rx="4"
+            fill="none"
+            stroke="#E5C158"
+            strokeWidth="2.4"
+            transform="rotate(45 32 32)"
+          />
+          {/* Kubah & Kitab Minimalis */}
+          <path
+            d="M32 18 C27 23 24 27 24 32 L40 32 C40 27 37 23 32 18 Z"
+            fill="#E5C158"
+          />
+          <path
+            d="M22 36 Q27 33 32 36 Q37 33 42 36 L42 43 Q37 40 32 43 Q27 40 22 43 Z"
+            fill="#FFFFFF"
+            opacity="0.95"
+          />
+          <circle cx="32" cy="14" r="2" fill="#F3D578" />
+        </svg>
+      )}
+
+      {/* Indikator halus saat kursor diarahkan ke logo */}
+      <span className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/45 opacity-0 transition-opacity group-hover:opacity-100">
+        <ImagePlus className="h-4 w-4 text-[#F3D578]" />
+      </span>
+    </button>
+  );
+};
+
+const formatRupiah = (amount: number) =>
+  new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', maximumFractionDigits: 0 }).format(amount);
+
+const StatusBadge: React.FC<{ status: string }> = ({ status }) => {
+  const styles: Record<string, string> = {
+    Aktif: 'bg-emerald-100 text-emerald-800 border-emerald-200',
+    Hadir: 'bg-emerald-100 text-emerald-800 border-emerald-200',
+    Lunas: 'bg-emerald-100 text-emerald-800 border-emerald-200',
+    Mumtaz: 'bg-emerald-100 text-emerald-800 border-emerald-200',
+    'Kembali Tepat Waktu': 'bg-emerald-100 text-emerald-800 border-emerald-200',
+    Disetujui: 'bg-emerald-100 text-emerald-800 border-emerald-200',
+    'Jayyid Jiddan': 'bg-teal-100 text-teal-800 border-teal-200',
+    'Sedang Keluar': 'bg-amber-100 text-amber-800 border-amber-200',
+    'Izin Keluar': 'bg-amber-100 text-amber-800 border-amber-200',
+    Izin: 'bg-amber-100 text-amber-800 border-amber-200',
+    Menunggu: 'bg-amber-100 text-amber-800 border-amber-200',
+    'Menunggu Persetujuan': 'bg-amber-100 text-amber-800 border-amber-200',
+    'Menunggu Verifikasi': 'bg-blue-100 text-blue-800 border-blue-200',
+    Sakit: 'bg-sky-100 text-sky-800 border-sky-200',
+    Terlambat: 'bg-rose-100 text-rose-800 border-rose-200',
+    'Belum Lunas': 'bg-rose-100 text-rose-800 border-rose-200',
+    Alpha: 'bg-rose-100 text-rose-800 border-rose-200',
+    Ditolak: 'bg-rose-100 text-rose-800 border-rose-200',
+  };
+  return (
+    <span
+      className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-semibold ${
+        styles[status] || 'bg-slate-100 text-slate-700 border-slate-200'
+      }`}
+    >
+      {status}
+    </span>
+  );
+};
+
+/* ============================================================================
+ * 6. HALAMAN PEMILIHAN PORTAL / LOGIN RBAC
+ * ============================================================================ */
+
+const PortalSelectionScreen: React.FC = () => {
+  const { setRole, setActiveTab, notify } = usePortal();
+
+  const handleEnterRole = (r: RoleId) => {
+    setRole(r);
+    setActiveTab('dashboard');
+    notify(`Masuk sebagai ${ROLE_CONFIGS[r].label} (${ROLE_CONFIGS[r].userName})`, 'success');
+  };
+
+  return (
+    <div className="relative min-h-screen overflow-hidden bg-[#072B20] text-white">
+      <IslamicGeometricPattern opacity={0.11} color="#D4AF37" />
+      <div className="relative z-10 mx-auto flex min-h-screen max-w-6xl flex-col justify-between px-4 py-8 sm:px-6 lg:px-8">
+        {/* Header */}
+        <header className="flex flex-col items-center justify-between gap-4 border-b border-[#D4AF37]/25 pb-6 sm:flex-row">
+          <div className="flex items-center gap-4">
+            <AlHikamLogo size="lg" />
+            <div>
+              <p className="text-xs font-semibold uppercase tracking-[0.2em] text-[#E5C158]">
+                Sistem Informasi Pesantren Terpadu
+              </p>
+              <h1 className="text-xl font-bold tracking-tight text-white sm:text-2xl">
+                PORTAL PESANTREN AL-HIKAM KEMAYORAN
+              </h1>
+            </div>
+          </div>
+          <div className="flex items-center gap-2 rounded-full border border-emerald-400/30 bg-emerald-950/70 px-4 py-1.5 text-xs text-emerald-100">
+            <Lock className="h-3.5 w-3.5 text-[#E5C158]" />
+            <span>Mode Simulasi Aman • RBAC 5 Peran Aktif</span>
+          </div>
+        </header>
+
+        {/* Main Content */}
+        <main className="my-8">
+          <div className="mb-8 max-w-3xl">
+            <span className="inline-flex items-center gap-1.5 rounded-full bg-[#D4AF37]/15 px-3 py-1 text-xs font-medium text-[#F3D578] ring-1 ring-[#D4AF37]/40">
+              <Sparkles className="h-3.5 w-3.5" />
+              Fondasi Operasional Pesantren Digital
+            </span>
+            <h2 className="mt-3 text-2xl font-bold leading-snug text-white sm:text-4xl">
+              Pilih Portal Akses Sesuai Peran Anda
+            </h2>
+            <p className="mt-2 text-sm text-emerald-100/80 sm:text-base">
+              Seluruh data yang ditampilkan merupakan data simulasi. Setiap portal memiliki hak akses terpisah namun
+              saling terintegrasi secara real-time (perizinan gerbang, akademik, keuangan, dan pengumuman).
+            </p>
+          </div>
+
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+            {(Object.values(ROLE_CONFIGS) as RoleConfig[]).map((cfg) => {
+              const IconComp = cfg.menus[0].icon;
+              return (
+                <button
+                  key={cfg.id}
+                  onClick={() => handleEnterRole(cfg.id)}
+                  className="group relative flex flex-col justify-between overflow-hidden rounded-2xl border border-emerald-700/60 bg-white/95 p-5 text-left text-slate-900 shadow-lg transition-all duration-200 hover:-translate-y-1 hover:border-[#D4AF37] hover:shadow-2xl focus:outline-none focus:ring-2 focus:ring-[#D4AF37]"
+                >
+                  <div>
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-[#0B3D2E] text-[#E5C158] shadow-sm transition-colors group-hover:bg-emerald-800">
+                        <IconComp className="h-5 w-5" />
+                      </div>
+                      <span className="rounded-full bg-emerald-50 px-2.5 py-1 text-[11px] font-semibold text-emerald-800 ring-1 ring-emerald-200">
+                        {cfg.menus.length} Modul
+                      </span>
+                    </div>
+                    <h3 className="mt-4 text-lg font-bold text-[#0B3D2E]">{cfg.label}</h3>
+                    <p className="text-xs font-medium text-amber-700">{cfg.userName}</p>
+                    <p className="mt-2 text-xs leading-relaxed text-slate-600">{cfg.description}</p>
+                  </div>
+                  <div className="mt-5 flex items-center justify-between border-t border-slate-100 pt-3 text-xs font-semibold text-[#0B3D2E]">
+                    <span>Masuk Portal</span>
+                    <ChevronRight className="h-4 w-4 text-[#D4AF37] transition-transform group-hover:translate-x-1" />
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </main>
+
+        {/* Footer */}
+        <footer className="flex flex-col items-center justify-between gap-2 border-t border-[#D4AF37]/20 pt-5 text-xs text-emerald-200/75 sm:flex-row">
+          <p>© 2026 Pondok Pesantren Al-Hikam Kemayoran • Sistem Terpadu v1.0 (Simulasi)</p>
+          <p>Privasi Terjaga: Biometrik Dinonaktifkan Hingga Audit & Persetujuan Tersedia</p>
+        </footer>
+      </div>
+    </div>
+  );
+};
+
+/* ============================================================================
+ * 7. MODUL 1: DEWAN PENGASUH
+ * ============================================================================ */
+
+const PengasuhView: React.FC = () => {
+  const { activeTab, santriList, izinList, tagihanList, kebijakanList, updateKebijakanStatus, notify } = usePortal();
+
+  const totalLunas = tagihanList.filter((t) => t.status === 'Lunas').reduce((acc, t) => acc + t.nominal, 0);
+  const sedangKeluar = izinList.filter((i) => i.status === 'Sedang Keluar').length;
+  const terlambatCount = izinList.filter((i) => i.status === 'Terlambat').length;
+
+  const pieStatusSantri = [
+    { name: 'Aktif di Pondok', value: santriList.filter((s) => s.status === 'Aktif').length, color: '#0B3D2E' },
+    { name: 'Izin Keluar', value: santriList.filter((s) => s.status === 'Izin Keluar').length, color: '#D4AF37' },
+    { name: 'Sakit (UKP)', value: santriList.filter((s) => s.status === 'Sakit').length, color: '#10B981' },
+  ];
+
+  if (activeTab === 'monitoring') {
+    return (
+      <div className="space-y-6">
+        <div>
+          <h2 className="text-xl font-bold text-[#0B3D2E]">Monitoring Santri, Pengurus & Asatidz</h2>
+          <p className="text-sm text-slate-600">Pantauan real-time kehadiran, kedisiplinan, dan aktivitas akademik.</p>
+        </div>
+
+        <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
+          {[
+            { title: 'Total Asatidz Aktif', val: '42 Ustadz/ah', sub: 'Kehadiran mengajar hari ini: 98%', icon: GraduationCap },
+            { title: 'Pengurus Organisasi', val: '28 Pengurus', sub: 'Pos keamanan & kesekretariatan siaga', icon: ShieldCheck },
+            { title: 'Rata-rata Disiplin', val: '95.0 / 100', sub: 'Tren pelanggaran turun 14% bulan ini', icon: Award },
+          ].map((item, idx) => (
+            <div key={idx} className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+              <div className="flex items-center justify-between">
+                <p className="text-xs font-semibold uppercase tracking-wider text-slate-500">{item.title}</p>
+                <item.icon className="h-5 w-5 text-[#D4AF37]" />
+              </div>
+              <p className="mt-2 text-2xl font-bold text-[#0B3D2E]">{item.val}</p>
+              <p className="mt-1 text-xs text-emerald-700">{item.sub}</p>
+            </div>
+          ))}
+        </div>
+
+        <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
+          <div className="border-b border-slate-100 px-5 py-4">
+            <h3 className="font-bold text-[#0B3D2E]">Daftar Pantauan Santri (Data Simulasi)</h3>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-sm">
+              <thead className="bg-emerald-50/70 text-xs uppercase text-[#0B3D2E]">
+                <tr>
+                  <th className="px-5 py-3">Santri</th>
+                  <th className="px-5 py-3">Kelas & Kamar</th>
+                  <th className="px-5 py-3">Hafalan</th>
+                  <th className="px-5 py-3">Rata Nilai</th>
+                  <th className="px-5 py-3">Disiplin</th>
+                  <th className="px-5 py-3">Status</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {santriList.map((s) => (
+                  <tr key={s.id} className="hover:bg-slate-50">
+                    <td className="px-5 py-3">
+                      <p className="font-semibold text-slate-900">{s.nama}</p>
+                      <p className="text-xs text-slate-500">NIS: {s.nis}</p>
+                    </td>
+                    <td className="px-5 py-3 text-slate-600">
+                      {s.kelas} • {s.kamar}
+                    </td>
+                    <td className="px-5 py-3 font-semibold text-emerald-700">{s.hafalanJuz} Juz</td>
+                    <td className="px-5 py-3 font-medium text-slate-800">{s.rataNilai}</td>
+                    <td className="px-5 py-3 font-medium text-slate-800">{s.poinDisiplin} poin</td>
+                    <td className="px-5 py-3">
+                      <StatusBadge status={s.status} />
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (activeTab === 'laporan') {
+    return (
+      <div className="space-y-6">
+        <div>
+          <h2 className="text-xl font-bold text-[#0B3D2E]">Laporan Pendidikan, Keamanan & Keuangan</h2>
+          <p className="text-sm text-slate-600">Ringkasan eksekutif bulanan untuk pengambilan keputusan Dewan Pengasuh.</p>
+        </div>
+
+        <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+          <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+            <h3 className="mb-1 font-bold text-[#0B3D2E]">Arus Kas Pesantren (Juta Rupiah)</h3>
+            <p className="mb-4 text-xs text-slate-500">Perbandingan realisasi syahriah & operasional 6 bulan terakhir</p>
+            <div className="h-64 w-full">
+              <ResponsiveContainer width="100%" height="100%">
+                <AreaChart data={CHART_KEUANGAN}>
+                  <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
+                  <XAxis dataKey="bulan" tick={{ fontSize: 12 }} />
+                  <YAxis tick={{ fontSize: 12 }} />
+                  <Tooltip />
+                  <Area type="monotone" dataKey="pemasukan" name="Pemasukan" stroke="#0B3D2E" fill="#10B981" fillOpacity={0.25} />
+                  <Area type="monotone" dataKey="pengeluaran" name="Pengeluaran" stroke="#D4AF37" fill="#D4AF37" fillOpacity={0.2} />
+                </AreaChart>
+              </ResponsiveContainer>
+            </div>
+          </div>
+
+          <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+            <h3 className="mb-1 font-bold text-[#0B3D2E]">Rata-rata Capaian Tahfidz per Jenjang</h3>
+            <p className="mb-4 text-xs text-slate-500">Capaian rata-rata jumlah Juz Al-Qur’an santri aktif</p>
+            <div className="h-64 w-full">
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={CHART_HAFALAN_UNIT}>
+                  <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
+                  <XAxis dataKey="unit" tick={{ fontSize: 12 }} />
+                  <YAxis tick={{ fontSize: 12 }} />
+                  <Tooltip />
+                  <Bar dataKey="rataJuz" name="Rata-rata Juz" fill="#0B3D2E" radius={[8, 8, 0, 0]} />
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+          </div>
+        </div>
+
+        <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+          <h3 className="mb-3 font-bold text-[#0B3D2E]">Log Audit Keamanan & Perizinan Terbaru</h3>
+          <div className="space-y-3">
+            {izinList.map((iz) => (
+              <div key={iz.id} className="flex flex-col justify-between gap-2 rounded-xl border border-slate-100 bg-slate-50/70 p-3.5 sm:flex-row sm:items-center">
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-mono text-xs font-bold text-[#0B3D2E]">{iz.id}</span>
+                    <span className="font-semibold text-slate-900">{iz.santriNama}</span>
+                    <StatusBadge status={iz.status} />
+                  </div>
+                  <p className="mt-1 text-xs text-slate-600">
+                    {iz.jenis} • Metode: {iz.metodeKembali || iz.metodeKeluar || 'Belum diverifikasi'} • Petugas:{' '}
+                    {iz.petugasVerifikasi || '-'}
+                  </p>
+                  {iz.alasanManual && (
+                    <p className="mt-1 text-xs font-medium text-amber-800">Catatan Manual: {iz.alasanManual}</p>
+                  )}
+                </div>
+                <div className="text-right text-xs text-slate-500">
+                  <p>Batas: {iz.batasKembali}</p>
+                  {iz.keterlambatanMenit ? (
+                    <p className="font-semibold text-rose-600">Terlambat {iz.keterlambatanMenit} menit</p>
+                  ) : null}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (activeTab === 'kebijakan') {
+    return (
+      <div className="space-y-6">
+        <div>
+          <h2 className="text-xl font-bold text-[#0B3D2E]">Pengawasan Kebijakan & Arsitektur Sistem</h2>
+          <p className="text-sm text-slate-600">Persetujuan kebijakan pesantren serta cetak biru keamanan backend.</p>
+        </div>
+
+        <div className="space-y-4">
+          {kebijakanList.map((kb) => (
+            <div key={kb.id} className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+              <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-start">
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="rounded-md bg-emerald-50 px-2 py-0.5 text-xs font-semibold text-emerald-800">
+                      {kb.unit}
+                    </span>
+                    <StatusBadge status={kb.status} />
+                  </div>
+                  <h3 className="mt-2 font-bold text-slate-900">{kb.judul}</h3>
+                  <p className="mt-1 text-sm text-slate-600">{kb.ringkasan}</p>
+                </div>
+                {kb.status === 'Menunggu Persetujuan' && (
+                  <div className="flex shrink-0 gap-2">
+                    <button
+                      onClick={() => {
+                        updateKebijakanStatus(kb.id, 'Aktif');
+                        notify(`Kebijakan "${kb.judul}" telah disetujui.`, 'success');
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-[#0B3D2E] px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-900"
+                    >
+                      <Check className="h-3.5 w-3.5" /> Setujui
+                    </button>
+                    <button
+                      onClick={() => {
+                        updateKebijakanStatus(kb.id, 'Revisi');
+                        notify(`Kebijakan dikembalikan untuk revisi.`, 'warning');
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                    >
+                      Revisi
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+          ))}
+        </div>
+
+        {/* Blueprint Arsitektur Backend */}
+        <div className="rounded-2xl border border-[#D4AF37]/40 bg-emerald-950 p-6 text-white">
+          <div className="flex items-center gap-2 text-[#E5C158]">
+            <Database className="h-5 w-5" />
+            <h3 className="font-bold">Cetak Biru Arsitektur Backend & Keamanan (Tahap Pengembangan)</h3>
+          </div>
+          <div className="mt-4 grid grid-cols-1 gap-4 text-xs text-emerald-100/90 md:grid-cols-3">
+            <div className="rounded-xl border border-emerald-800 bg-emerald-900/50 p-4">
+              <p className="font-bold text-[#E5C158]">1. Database Relasional Aman</p>
+              <p className="mt-1.5 leading-relaxed">
+                PostgreSQL dengan Prisma ORM. Enkripsi kolom sensitif (data wali & kesehatan), pemisahan tenant, dan
+                backup terenkripsi harian.
+              </p>
+            </div>
+            <div className="rounded-xl border border-emerald-800 bg-emerald-900/50 p-4">
+              <p className="font-bold text-[#E5C158]">2. API & Kontrol Akses (RBAC)</p>
+              <p className="mt-1.5 leading-relaxed">
+                REST/tRPC API dengan middleware otorisasi ketat untuk 5 peran. Setiap perubahan nilai, pembayaran, dan
+                verifikasi gerbang dicatat di tabel Audit Log.
+              </p>
+            </div>
+            <div className="rounded-xl border border-emerald-800 bg-emerald-900/50 p-4">
+              <p className="font-bold text-[#E5C158]">3. Kepatuhan Biometrik</p>
+              <p className="mt-1.5 leading-relaxed">
+                Face Recognition sengaja dinonaktifkan pada tahap fondasi ini sampai kebijakan privasi data santri dan
+                persetujuan tertulis wali santri disahkan.
+              </p>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // Dashboard Utama Pengasuh
+  return (
+    <div className="space-y-6">
+      {/* Banner Sambutan */}
+      <div className="relative overflow-hidden rounded-2xl bg-gradient-to-r from-[#0B3D2E] to-[#115E46] p-6 text-white shadow-md">
+        <IslamicGeometricPattern opacity={0.12} color="#D4AF37" />
+        <div className="relative z-10 flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
+          <div>
+            <p className="text-xs font-semibold uppercase tracking-widest text-[#E5C158]">Dewan Pengasuh • Ikhtisar Eksekutif</p>
+            <h2 className="mt-1 text-2xl font-bold">Assalamu’alaikum, KH. Ahmad Syafi’i, M.A.</h2>
+            <p className="mt-1 text-sm text-emerald-100/90">
+              Kondisi pesantren hari ini kondusif. Terdapat {kebijakanList.filter((k) => k.status === 'Menunggu Persetujuan').length} usulan kebijakan menunggu arahan Anda.
+            </p>
+          </div>
+          <div className="rounded-xl border border-[#D4AF37]/40 bg-black/20 px-4 py-3 text-right backdrop-blur-sm">
+            <p className="text-xs text-emerald-200">Status Operasional</p>
+            <p className="text-sm font-bold text-[#F3D578]">Aman & Terkendali</p>
+          </div>
+        </div>
+      </div>
+
+      {/* KPI Cards */}
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        {[
+          { label: 'Total Santri Aktif', value: `${santriList.length} (Simulasi)`, note: 'Skala Penuh: 485 Santri', icon: Users, accent: 'text-emerald-700' },
+          { label: 'Santri Izin Keluar', value: `${sedangKeluar} Santri`, note: `${terlambatCount} riwayat terlambat`, icon: ShieldCheck, accent: 'text-amber-600' },
+          { label: 'Syahriah Terkumpul', value: formatRupiah(totalLunas), note: 'Target bulan berjalan 84%', icon: Wallet, accent: 'text-emerald-700' },
+          { label: 'Rata-rata Kehadiran', value: '95.8%', note: 'Madrasah & Halaqah Tahfidz', icon: TrendingUp, accent: 'text-emerald-700' },
+        ].map((kpi, i) => (
+          <div key={i} className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-semibold text-slate-500">{kpi.label}</span>
+              <div className="rounded-lg bg-emerald-50 p-2 text-[#0B3D2E]">
+                <kpi.icon className="h-4 w-4" />
+              </div>
+            </div>
+            <p className="mt-3 text-2xl font-bold text-slate-900">{kpi.value}</p>
+            <p className={`mt-1 text-xs font-medium ${kpi.accent}`}>{kpi.note}</p>
+          </div>
+        ))}
+      </div>
+
+      {/* Charts */}
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
+        <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm lg:col-span-2">
+          <h3 className="font-bold text-[#0B3D2E]">Tren Keuangan Pesantren (Juta Rp)</h3>
+          <p className="mb-4 text-xs text-slate-500">Pemasukan syahriah & donasi dibandingkan belanja operasional</p>
+          <div className="h-64 w-full">
+            <ResponsiveContainer width="100%" height="100%">
+              <AreaChart data={CHART_KEUANGAN}>
+                <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
+                <XAxis dataKey="bulan" tick={{ fontSize: 12 }} />
+                <YAxis tick={{ fontSize: 12 }} />
+                <Tooltip />
+                <Area type="monotone" dataKey="pemasukan" name="Pemasukan" stroke="#0B3D2E" fill="#10B981" fillOpacity={0.25} />
+                <Area type="monotone" dataKey="pengeluaran" name="Pengeluaran" stroke="#D4AF37" fill="#D4AF37" fillOpacity={0.2} />
+              </AreaChart>
+            </ResponsiveContainer>
+          </div>
+        </div>
+
+        <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+          <h3 className="font-bold text-[#0B3D2E]">Distribusi Keberadaan Santri</h3>
+          <p className="mb-2 text-xs text-slate-500">Data kehadiran di lingkungan pondok</p>
+          <div className="h-52 w-full">
+            <ResponsiveContainer width="100%" height="100%">
+              <PieChart>
+                <Pie data={pieStatusSantri} dataKey="value" nameKey="name" innerRadius={48} outerRadius={75} paddingAngle={4}>
+                  {pieStatusSantri.map((entry, index) => (
+                    <Cell key={index} fill={entry.color} />
+                  ))}
+                </Pie>
+                <Tooltip />
+              </PieChart>
+            </ResponsiveContainer>
+          </div>
+          <div className="space-y-1.5 text-xs">
+            {pieStatusSantri.map((item, idx) => (
+              <div key={idx} className="flex items-center justify-between">
+                <span className="flex items-center gap-2 text-slate-600">
+                  <span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: item.color }} />
+                  {item.name}
+                </span>
+                <span className="font-bold text-slate-800">{item.value} Santri</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+/* ============================================================================
+ * 8. MODUL 2: WALI SANTRI
+ * ============================================================================ */
+
+const WaliView: React.FC = () => {
+  const {
+    activeTab,
+    santriList,
+    hafalanList,
+    nilaiList,
+    tagihanList,
+    izinList,
+    pengumumanList,
+    createIzinRequest,
+    updateTagihanStatus,
+    notify,
+  } = usePortal();
+
+  // Simulasi: Wali terhubung ke santri s1 (Ahmad Fauzan)
+  const anak = santriList.find((s) => s.id === 's1') || santriList[0];
+  const anakHafalan = hafalanList.filter((h) => h.santriId === anak.id);
+  const anakNilai = nilaiList.filter((n) => n.santriId === anak.id);
+  const anakTagihan = tagihanList.filter((t) => t.santriId === anak.id);
+  const anakIzin = izinList.filter((i) => i.santriId === anak.id);
+
+  const [jenisIzin, setJenisIzin] = useState<IzinRecord['jenis']>('Pulang');
+  const [alasanIzin, setAlasanIzin] = useState('');
+  const [batasKembali, setBatasKembali] = useState('2026-12-05 17:00');
+
+  const handleSubmitIzin = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!alasanIzin.trim()) {
+      notify('Mohon isi alasan pengajuan izin terlebih dahulu.', 'warning');
+      return;
+    }
+    createIzinRequest({
+      santriId: anak.id,
+      jenis: jenisIzin,
+      alasan: alasanIzin.trim(),
+      batasKembali,
+    });
+    setAlasanIzin('');
+  };
+
+  if (activeTab === 'akademik') {
+    return (
+      <div className="space-y-6">
+        <div>
+          <h2 className="text-xl font-bold text-[#0B3D2E]">Hafalan & Nilai Akademik — {anak.nama}</h2>
+          <p className="text-sm text-slate-600">Laporan setoran tahfidz terbaru dan pencapaian pelajaran diniyah/formal.</p>
+        </div>
+
+        <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+          <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+            <h3 className="mb-3 font-bold text-[#0B3D2E]">Riwayat Setoran Hafalan</h3>
+            <div className="space-y-3">
+              {anakHafalan.map((h) => (
+                <div key={h.id} className="rounded-xl border border-emerald-100 bg-emerald-50/40 p-3.5">
+                  <div className="flex items-center justify-between">
+                    <span className="font-bold text-[#0B3D2E]">
+                      {h.surat} ({h.ayat}) • Juz {h.juz}
+                    </span>
+                    <StatusBadge status={h.predikat} />
+                  </div>
+                  <p className="mt-1 text-xs text-slate-600">{h.catatan}</p>
+                  <p className="mt-2 text-[11px] text-slate-500">
+                    {h.tanggal} • Musyrif: {h.ustadz}
+                  </p>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+            <h3 className="mb-3 font-bold text-[#0B3D2E]">Daftar Nilai Semester Ganjil</h3>
+            <div className="divide-y divide-slate-100">
+              {anakNilai.map((n) => (
+                <div key={n.id} className="flex items-center justify-between py-3">
+                  <div>
+                    <p className="font-semibold text-slate-900">{n.mapel}</p>
+                    <p className="text-xs text-slate-500">
+                      {n.kategori} • Tugas: {n.nilaiTugas} | Ujian: {n.nilaiUjian}
+                    </p>
+                  </div>
+                  <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-[#0B3D2E] font-bold text-[#F3D578]">
+                    {n.nilaiAkhir}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (activeTab === 'keuangan') {
+    return (
+      <div className="space-y-6">
+        <div>
+          <h2 className="text-xl font-bold text-[#0B3D2E]">Tagihan Syahriah & Riwayat Pembayaran</h2>
+          <p className="text-sm text-slate-600">Transparansi administrasi keuangan santri atas nama {anak.nama}.</p>
+        </div>
+        <div className="space-y-3">
+          {anakTagihan.map((t) => (
+            <div key={t.id} className="flex flex-col justify-between gap-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:flex-row sm:items-center">
+              <div>
+                <div className="flex items-center gap-2">
+                  <span className="font-mono text-xs font-semibold text-slate-500">{t.id}</span>
+                  <StatusBadge status={t.status} />
+                </div>
+                <h3 className="mt-1 font-bold text-slate-900">
+                  {t.bulan} — {t.komponen}
+                </h3>
+                <p className="mt-0.5 text-lg font-bold text-[#0B3D2E]">{formatRupiah(t.nominal)}</p>
+              </div>
+              {t.status === 'Belum Lunas' ? (
+                <button
+                  onClick={() => updateTagihanStatus(t.id, 'Menunggu Verifikasi')}
+                  className="inline-flex items-center justify-center gap-2 rounded-xl bg-[#0B3D2E] px-4 py-2.5 text-xs font-semibold text-white hover:bg-emerald-900"
+                >
+                  <CreditCard className="h-4 w-4 text-[#E5C158]" />
+                  Konfirmasi Transfer (Simulasi)
+                </button>
+              ) : (
+                <p className="text-xs font-medium text-emerald-700">
+                  {t.tanggalBayar ? `Dibayar pada ${t.tanggalBayar}` : 'Sedang diverifikasi bendahara'}
+                </p>
+              )}
+            </div>
+          ))}
+        </div>
+      </div>
+    );
+  }
+
+  if (activeTab === 'perizinan') {
+    return (
+      <div className="space-y-6">
+        <div>
+          <h2 className="text-xl font-bold text-[#0B3D2E]">Pengajuan Izin Pulang / Keluar Santri</h2>
+          <p className="text-sm text-slate-600">
+            Pengajuan izin akan diteruskan langsung ke Portal Pengurus & Pos Keamanan untuk verifikasi gerbang.
+          </p>
+        </div>
+
+        <div className="grid grid-cols-1 gap-6 lg:grid-cols-5">
+          <form onSubmit={handleSubmitIzin} className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm lg:col-span-2">
+            <h3 className="font-bold text-[#0B3D2E]">Formulir Izin Baru</h3>
+            <div>
+              <label className="mb-1 block text-xs font-semibold text-slate-700">Jenis Izin</label>
+              <select
+                value={jenisIzin}
+                onChange={(e) => setJenisIzin(e.target.value as IzinRecord['jenis'])}
+                className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm focus:border-[#0B3D2E] focus:outline-none"
+              >
+                <option value="Pulang">Izin Pulang</option>
+                <option value="Keluar Sementara">Keluar Sementara</option>
+                <option value="Berobat">Izin Berobat</option>
+              </select>
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-semibold text-slate-700">Rencana Batas Kembali</label>
+              <input
+                type="text"
+                value={batasKembali}
+                onChange={(e) => setBatasKembali(e.target.value)}
+                className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm focus:border-[#0B3D2E] focus:outline-none"
+                placeholder="YYYY-MM-DD HH:mm"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-semibold text-slate-700">Alasan & Penjemput</label>
+              <textarea
+                rows={3}
+                value={alasanIzin}
+                onChange={(e) => setAlasanIzin(e.target.value)}
+                placeholder="Contoh: Acara keluarga di rumah, dijemput langsung oleh Ayah..."
+                className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm focus:border-[#0B3D2E] focus:outline-none"
+              />
+            </div>
+            <button
+              type="submit"
+              className="w-full rounded-xl bg-[#0B3D2E] py-2.5 text-sm font-semibold text-white transition hover:bg-emerald-900"
+            >
+              Kirim Pengajuan Izin
+            </button>
+          </form>
+
+          <div className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm lg:col-span-3">
+            <h3 className="font-bold text-[#0B3D2E]">Status Perizinan {anak.nama}</h3>
+            {anakIzin.map((iz) => (
+              <div key={iz.id} className="rounded-xl border border-slate-100 bg-slate-50 p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-bold text-slate-900">
+                    {iz.jenis} ({iz.id})
+                  </span>
+                  <StatusBadge status={iz.status} />
+                </div>
+                <p className="mt-1 text-xs text-slate-600">{iz.alasan}</p>
+                <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-slate-500">
+                  <span>Batas Kembali: {iz.batasKembali}</span>
+                  {iz.waktuKeluar && <span>Keluar: {iz.waktuKeluar}</span>}
+                  {iz.metodeKeluar && <span>Verifikasi: {iz.metodeKeluar}</span>}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (activeTab === 'pengumuman') {
+    return (
+      <div className="space-y-4">
+        <h2 className="text-xl font-bold text-[#0B3D2E]">Pengumuman Resmi Pesantren</h2>
+        {pengumumanList.map((p) => (
+          <div key={p.id} className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="rounded-full bg-emerald-50 px-2.5 py-0.5 text-xs font-semibold text-emerald-800">
+                {p.kategori}
+              </span>
+              <span className="text-xs text-slate-500">{p.tanggal}</span>
+            </div>
+            <h3 className="mt-2 text-base font-bold text-slate-900">{p.judul}</h3>
+            <p className="mt-1.5 text-sm leading-relaxed text-slate-600">{p.isi}</p>
+            <p className="mt-3 text-xs font-medium text-[#0B3D2E]">Oleh: {p.penulis}</p>
+          </div>
+        ))}
+      </div>
+    );
+  }
+
+  // Dashboard Wali Santri
+  return (
+    <div className="space-y-6">
+      <div className="relative overflow-hidden rounded-2xl bg-[#0B3D2E] p-6 text-white">
+        <IslamicGeometricPattern opacity={0.1} color="#D4AF37" />
+        <div className="relative z-10 flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
+          <div>
+            <p className="text-xs font-semibold uppercase tracking-wider text-[#E5C158]">Portal Wali Santri</p>
+            <h2 className="mt-1 text-2xl font-bold">{anak.nama}</h2>
+            <p className="text-sm text-emerald-100">
+              NIS {anak.nis} • {anak.kelas} • Kamar {anak.kamar}
+            </p>
+          </div>
+          <StatusBadge status={anak.status} />
+        </div>
+      </div>
+
+      <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
+        {[
+          { label: 'Capaian Tahfidz', val: `${anak.hafalanJuz} Juz`, sub: 'Target tahun ini: 15 Juz' },
+          { label: 'Rata-rata Nilai', val: `${anak.rataNilai}`, sub: 'Predikat Mumtaz' },
+          { label: 'Kehadiran Bulan Ini', val: `${anak.kehadiranPersen}%`, sub: '0 Alpha' },
+          { label: 'Poin Kedisiplinan', val: `${anak.poinDisiplin}/100`, sub: 'Sangat Baik' },
+        ].map((c, idx) => (
+          <div key={idx} className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+            <p className="text-xs font-medium text-slate-500">{c.label}</p>
+            <p className="mt-2 text-2xl font-bold text-[#0B3D2E]">{c.val}</p>
+            <p className="mt-1 text-xs text-emerald-700">{c.sub}</p>
+          </div>
+        ))}
+      </div>
+
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+        <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+          <h3 className="mb-3 font-bold text-[#0B3D2E]">Setoran Hafalan Terakhir</h3>
+          {anakHafalan.slice(0, 2).map((h) => (
+            <div key={h.id} className="mb-3 rounded-xl bg-emerald-50/50 p-3.5 last:mb-0">
+              <div className="flex items-center justify-between">
+                <p className="font-semibold text-slate-900">
+                  {h.surat} ({h.ayat})
+                </p>
+                <StatusBadge status={h.predikat} />
+              </div>
+              <p className="mt-1 text-xs text-slate-600">{h.catatan}</p>
+            </div>
+          ))}
+        </div>
+
+        <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+          <h3 className="mb-3 font-bold text-[#0B3D2E]">Pengumuman Terbaru</h3>
+          {pengumumanList.slice(0, 2).map((p) => (
+            <div key={p.id} className="mb-3 border-b border-slate-100 pb-3 last:mb-0 last:border-0 last:pb-0">
+              <p className="text-xs font-semibold text-amber-700">{p.tanggal} • {p.kategori}</p>
+              <p className="font-semibold text-slate-900">{p.judul}</p>
+              <p className="mt-0.5 line-clamp-2 text-xs text-slate-600">{p.isi}</p>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+};
+
+/* ============================================================================
+ * 9. MODUL 3: SANTRI
+ * ============================================================================ */
+
+const SantriView: React.FC = () => {
+  const { activeTab, santriList, hafalanList, nilaiList, pengumumanList, addHafalan, notify } = usePortal();
+  const me = santriList[0];
+  const myHafalan = hafalanList.filter((h) => h.santriId === me.id);
+  const myNilai = nilaiList.filter((n) => n.santriId === me.id);
+
+  const [surat, setSurat] = useState('');
+  const [ayat, setAyat] = useState('');
+  const [catatanMandiri, setCatatanMandiri] = useState('');
+
+  const handleCatatMurajaah = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!surat.trim() || !ayat.trim()) {
+      notify('Lengkapi nama surat dan ayat murajaah.', 'warning');
+      return;
+    }
+    addHafalan({
+      santriId: me.id,
+      santriNama: me.nama,
+      tanggal: '2026-12-01',
+      surat: surat.trim(),
+      ayat: ayat.trim(),
+      juz: me.hafalanJuz,
+      predikat: 'Jayyid',
+      ustadz: 'Catatan Mandiri (Menunggu Tasmi’)',
+      catatan: catatanMandiri.trim() || 'Siap disetorkan pada halaqah berikutnya.',
+    });
+    setSurat('');
+    setAyat('');
+    setCatatanMandiri('');
+  };
+
+  if (activeTab === 'jadwal') {
+    return (
+      <div className="space-y-4">
+        <div>
+          <h2 className="text-xl font-bold text-[#0B3D2E]">Jadwal Harian Santri Al-Hikam</h2>
+          <p className="text-sm text-slate-600">Disiplin waktu adalah kunci keberkahan ilmu di pesantren.</p>
+        </div>
+        <div className="space-y-3">
+          {JADWAL_HARIAN_SANTRI.map((j, idx) => (
+            <div key={idx} className="flex flex-col justify-between gap-2 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:flex-row sm:items-center">
+              <div className="flex items-center gap-4">
+                <div className="rounded-xl bg-[#0B3D2E] px-3 py-2 text-center text-xs font-bold text-[#F3D578]">
+                  {j.waktu}
+                </div>
+                <div>
+                  <p className="font-bold text-slate-900">{j.kegiatan}</p>
+                  <p className="text-xs text-slate-500">Lokasi: {j.lokasi}</p>
+                </div>
+              </div>
+              <span className="self-start rounded-full bg-emerald-50 px-3 py-1 text-xs font-semibold text-emerald-800 sm:self-center">
+                {j.kategori}
+              </span>
+            </div>
+          ))}
+        </div>
+      </div>
+    );
+  }
+
+  if (activeTab === 'raport') {
+    return (
+      <div className="space-y-6">
+        <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+          <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+            <h3 className="mb-3 font-bold text-[#0B3D2E]">Raport Nilai Sementara</h3>
+            <div className="divide-y divide-slate-100">
+              {myNilai.map((n) => (
+                <div key={n.id} className="flex items-center justify-between py-3">
+                  <div>
+                    <p className="font-semibold text-slate-900">{n.mapel}</p>
+                    <p className="text-xs text-slate-500">{n.kategori}</p>
+                  </div>
+                  <span className="rounded-lg bg-emerald-50 px-3 py-1 text-sm font-bold text-[#0B3D2E]">{n.nilaiAkhir}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <form onSubmit={handleCatatMurajaah} className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+            <h3 className="font-bold text-[#0B3D2E]">Catat Persiapan Setoran Hafalan</h3>
+            <p className="text-xs text-slate-500">Catat hafalan baru atau murajaah yang akan disetorkan ke musyrif.</p>
+            <input
+              type="text"
+              value={surat}
+              onChange={(e) => setSurat(e.target.value)}
+              placeholder="Nama Surat (mis. QS. Ar-Ra'd)"
+              className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm focus:border-[#0B3D2E] focus:outline-none"
+            />
+            <input
+              type="text"
+              value={ayat}
+              onChange={(e) => setAyat(e.target.value)}
+              placeholder="Rentang Ayat (mis. 1 - 15)"
+              className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm focus:border-[#0B3D2E] focus:outline-none"
+            />
+            <input
+              type="text"
+              value={catatanMandiri}
+              onChange={(e) => setCatatanMandiri(e.target.value)}
+              placeholder="Catatan pribadi (opsional)"
+              className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm focus:border-[#0B3D2E] focus:outline-none"
+            />
+            <button
+              type="submit"
+              className="w-full rounded-xl bg-[#0B3D2E] py-2.5 text-sm font-semibold text-white hover:bg-emerald-900"
+            >
+              Simpan Catatan Setoran
+            </button>
+          </form>
+        </div>
+
+        <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+          <h3 className="mb-3 font-bold text-[#0B3D2E]">Riwayat Setoran Hafalan Saya</h3>
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+            {myHafalan.map((h) => (
+              <div key={h.id} className="rounded-xl border border-slate-100 bg-slate-50 p-3.5">
+                <div className="flex items-center justify-between">
+                  <span className="font-bold text-[#0B3D2E]">
+                    {h.surat} ({h.ayat})
+                  </span>
+                  <StatusBadge status={h.predikat} />
+                </div>
+                <p className="mt-1 text-xs text-slate-600">{h.catatan}</p>
+                <p className="mt-1.5 text-[11px] text-slate-400">
+                  {h.tanggal} • {h.ustadz}
+                </p>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (activeTab === 'riwayat') {
+    return (
+      <div className="space-y-4">
+        <h2 className="text-xl font-bold text-[#0B3D2E]">Pengumuman & Riwayat Kegiatan</h2>
+        {pengumumanList.map((p) => (
+          <div key={p.id} className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+            <span className="text-xs font-semibold text-amber-700">{p.tanggal} • {p.kategori}</span>
+            <h3 className="mt-1 font-bold text-slate-900">{p.judul}</h3>
+            <p className="mt-1 text-sm text-slate-600">{p.isi}</p>
+          </div>
+        ))}
+      </div>
+    );
+  }
+
+  // Dashboard Santri
+  return (
+    <div className="space-y-6">
+      <div className="relative overflow-hidden rounded-2xl bg-gradient-to-r from-[#0B3D2E] to-emerald-800 p-6 text-white">
+        <IslamicGeometricPattern opacity={0.12} color="#D4AF37" />
+        <div className="relative z-10 flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
+          <div>
+            <p className="text-xs font-semibold uppercase tracking-widest text-[#E5C158]">Ahlan wa Sahlan</p>
+            <h2 className="mt-1 text-2xl font-bold">{me.nama}</h2>
+            <p className="text-sm text-emerald-100">
+              {me.kelas} • Kamar {me.kamar} • Total Hafalan: {me.hafalanJuz} Juz
+            </p>
+          </div>
+          {/* Kartu Identitas QR Simulasi Santri */}
+          <div className="flex items-center gap-3 rounded-xl border border-[#D4AF37]/40 bg-white/10 px-4 py-2.5 backdrop-blur-sm">
+            <QrCode className="h-9 w-9 text-[#F3D578]" />
+            <div>
+              <p className="text-[11px] text-emerald-200">ID Kartu Gerbang</p>
+              <p className="font-mono text-sm font-bold text-white">{me.nis}</p>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+        <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+          <h3 className="mb-3 font-bold text-[#0B3D2E]">Agenda Hari Ini</h3>
+          <div className="space-y-2.5">
+            {JADWAL_HARIAN_SANTRI.slice(0, 4).map((j, i) => (
+              <div key={i} className="flex items-center justify-between rounded-xl bg-slate-50 px-3.5 py-2.5 text-sm">
+                <span className="font-semibold text-slate-800">{j.kegiatan}</span>
+                <span className="shrink-0 font-mono text-xs text-emerald-700">{j.waktu.split(' - ')[0]}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+          <h3 className="mb-3 font-bold text-[#0B3D2E]">Pencapaian Akademik & Tahfidz</h3>
+          <div className="grid grid-cols-2 gap-3">
+            <div className="rounded-xl bg-emerald-50 p-4">
+              <p className="text-xs text-emerald-800">Hafalan Saat Ini</p>
+              <p className="mt-1 text-2xl font-bold text-[#0B3D2E]">{me.hafalanJuz} Juz</p>
+            </div>
+            <div className="rounded-xl bg-amber-50 p-4">
+              <p className="text-xs text-amber-800">Rata-rata Nilai</p>
+              <p className="mt-1 text-2xl font-bold text-amber-900">{me.rataNilai}</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+/* ============================================================================
+ * 10. MODUL 4: PENGURUS (TERMASUK FITUR KHUSUS KEAMANAN 3-VERIFIKASI)
+ * ============================================================================ */
+
+const PengurusView: React.FC = () => {
+  const {
+    activeTab,
+    santriList,
+    addSantri,
+    izinList,
+    processIzinVerification,
+    tagihanList,
+    updateTagihanStatus,
+    pengumumanList,
+    addPengumuman,
+    notify,
+  } = usePortal();
+
+  // State Pendaftaran Santri Baru
+  const [searchSantri, setSearchSantri] = useState('');
+  const [newNama, setNewNama] = useState('');
+  const [newKelas, setNewKelas] = useState('1 Tsanawiyah A');
+  const [newKamar, setNewKamar] = useState('Al-Farabi 01');
+  const [newWali, setNewWali] = useState('');
+
+  // State Verifikasi Keamanan 3 Metode
+  const [selectedIzinId, setSelectedIzinId] = useState<string>(izinList[0]?.id || '');
+  const [verifMethod, setVerifMethod] = useState<'QR Code' | 'Face Recognition (Simulasi)' | 'Verifikasi Manual'>('QR Code');
+  const [petugasNama, setPetugasNama] = useState('Ust. Muhammad Ilham (NIP-014)');
+  const [alasanManual, setAlasanManual] = useState('');
+  const [qrInput, setQrInput] = useState('');
+
+  // State Pengumuman Baru
+  const [judulInfo, setJudulInfo] = useState('');
+  const [kategoriInfo, setKategoriInfo] = useState<Pengumuman['kategori']>('Umum');
+  const [isiInfo, setIsiInfo] = useState('');
+
+  const selectedIzin = izinList.find((i) => i.id === selectedIzinId) || izinList[0];
+
+  const handleAddSantri = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newNama.trim() || !newWali.trim()) {
+      notify('Nama santri dan nama wali wajib diisi.', 'warning');
+      return;
+    }
+    addSantri({
+      nis: `2026${String(santriList.length + 101)}`,
+      nama: newNama.trim(),
+      kelas: newKelas,
+      kamar: newKamar,
+      wali: newWali.trim(),
+      status: 'Aktif',
+      hafalanJuz: 1,
+      rataNilai: 85,
+      poinDisiplin: 100,
+      kehadiranPersen: 100,
+    });
+    setNewNama('');
+    setNewWali('');
+  };
+
+  const handleGateAction = (action: 'keluar' | 'kembali' | 'tolak') => {
+    if (!selectedIzin) return;
+    if (action !== 'tolak' && verifMethod === 'Verifikasi Manual' && (!alasanManual.trim() || !petugasNama.trim())) {
+      notify('Verifikasi manual wajib mencantumkan identitas petugas dan alasan verifikasi.', 'warning');
+      return;
+    }
+    processIzinVerification(selectedIzin.id, action, verifMethod, petugasNama, alasanManual);
+    setAlasanManual('');
+    setQrInput('');
+  };
+
+  const handleCreateAnnouncement = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!judulInfo.trim() || !isiInfo.trim()) {
+      notify('Judul dan isi pengumuman wajib diisi.', 'warning');
+      return;
+    }
+    addPengumuman({
+      judul: judulInfo.trim(),
+      isi: isiInfo.trim(),
+      kategori: kategoriInfo,
+      penulis: 'Pengurus Kesekretariatan',
+      target: 'Semua Pengguna',
+    });
+    setJudulInfo('');
+    setIsiInfo('');
+  };
+
+  if (activeTab === 'santri') {
+    const filtered = santriList.filter(
+      (s) => s.nama.toLowerCase().includes(searchSantri.toLowerCase()) || s.nis.includes(searchSantri)
+    );
+    return (
+      <div className="space-y-6">
+        <div>
+          <h2 className="text-xl font-bold text-[#0B3D2E]">Administrasi Data & Pendaftaran Santri Baru (PSB)</h2>
+          <p className="text-sm text-slate-600">Kelola biodata santri, penempatan kamar, dan pendaftaran baru.</p>
+        </div>
+
+        <form onSubmit={handleAddSantri} className="grid grid-cols-1 gap-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:grid-cols-2 lg:grid-cols-5">
+          <input
+            type="text"
+            placeholder="Nama Lengkap Santri (Simulasi)"
+            value={newNama}
+            onChange={(e) => setNewNama(e.target.value)}
+            className="rounded-xl border border-slate-300 px-3 py-2 text-sm focus:border-[#0B3D2E] focus:outline-none"
+          />
+          <input
+            type="text"
+            placeholder="Nama Wali Santri"
+            value={newWali}
+            onChange={(e) => setNewWali(e.target.value)}
+            className="rounded-xl border border-slate-300 px-3 py-2 text-sm focus:border-[#0B3D2E] focus:outline-none"
+          />
+          <input
+            type="text"
+            value={newKelas}
+            onChange={(e) => setNewKelas(e.target.value)}
+            className="rounded-xl border border-slate-300 px-3 py-2 text-sm focus:border-[#0B3D2E] focus:outline-none"
+          />
+          <input
+            type="text"
+            value={newKamar}
+            onChange={(e) => setNewKamar(e.target.value)}
+            className="rounded-xl border border-slate-300 px-3 py-2 text-sm focus:border-[#0B3D2E] focus:outline-none"
+          />
+          <button
+            type="submit"
+            className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#0B3D2E] px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-900"
+          >
+            <UserPlus className="h-4 w-4 text-[#E5C158]" /> Daftarkan
+          </button>
+        </form>
+
+        <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
+          <div className="flex flex-col justify-between gap-3 border-b border-slate-100 p-4 sm:flex-row sm:items-center">
+            <h3 className="font-bold text-[#0B3D2E]">Database Santri ({filtered.length})</h3>
+            <div className="relative">
+              <Search className="absolute left-3 top-2.5 h-4 w-4 text-slate-400" />
+              <input
+                type="text"
+                value={searchSantri}
+                onChange={(e) => setSearchSantri(e.target.value)}
+                placeholder="Cari nama / NIS..."
+                className="w-full rounded-xl border border-slate-300 py-2 pl-9 pr-3 text-xs focus:border-[#0B3D2E] focus:outline-none sm:w-64"
+              />
+            </div>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-sm">
+              <thead className="bg-emerald-50/70 text-xs uppercase text-[#0B3D2E]">
+                <tr>
+                  <th className="px-4 py-3">NIS & Nama</th>
+                  <th className="px-4 py-3">Kelas</th>
+                  <th className="px-4 py-3">Kamar</th>
+                  <th className="px-4 py-3">Wali Santri</th>
+                  <th className="px-4 py-3">Status</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {filtered.map((s) => (
+                  <tr key={s.id} className="hover:bg-slate-50">
+                    <td className="px-4 py-3">
+                      <p className="font-semibold text-slate-900">{s.nama}</p>
+                      <p className="font-mono text-xs text-slate-500">{s.nis}</p>
+                    </td>
+                    <td className="px-4 py-3 text-slate-600">{s.kelas}</td>
+                    <td className="px-4 py-3 text-slate-600">{s.kamar}</td>
+                    <td className="px-4 py-3 text-slate-600">{s.wali}</td>
+                    <td className="px-4 py-3">
+                      <StatusBadge status={s.status} />
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  /* ==========================================================================
+   * FITUR KHUSUS KEAMANAN: SISTEM PERIZINAN 3 METODE VERIFIKASI
+   * ========================================================================== */
+  if (activeTab === 'perizinan') {
+    return (
+      <div className="space-y-6">
+        <div className="flex flex-col justify-between gap-2 sm:flex-row sm:items-center">
+          <div>
+            <h2 className="text-xl font-bold text-[#0B3D2E]">Sistem Keamanan & Perizinan Gerbang (3-Verifikasi)</h2>
+            <p className="text-sm text-slate-600">
+              Verifikasi keluar-kembali santri melalui QR Code, simulasi Face Recognition, atau verifikasi manual petugas.
+            </p>
+          </div>
+          <span className="inline-flex items-center gap-1.5 self-start rounded-full bg-amber-50 px-3 py-1 text-xs font-semibold text-amber-800 ring-1 ring-amber-200">
+            <ShieldCheck className="h-3.5 w-3.5" /> Audit Log Aktif
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
+          {/* Daftar Pengajuan Izin */}
+          <div className="space-y-3 lg:col-span-5">
+            <h3 className="text-sm font-bold uppercase tracking-wider text-slate-500">Antrean & Riwayat Izin</h3>
+            {izinList.map((iz) => {
+              const active = selectedIzin?.id === iz.id;
+              return (
+                <button
+                  key={iz.id}
+                  onClick={() => setSelectedIzinId(iz.id)}
+                  className={`w-full rounded-2xl border p-4 text-left transition ${
+                    active
+                      ? 'border-[#0B3D2E] bg-emerald-50/70 ring-2 ring-[#0B3D2E]/20'
+                      : 'border-slate-200 bg-white hover:border-emerald-300'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono text-xs font-bold text-[#0B3D2E]">{iz.id}</span>
+                    <StatusBadge status={iz.status} />
+                  </div>
+                  <p className="mt-1 font-bold text-slate-900">{iz.santriNama}</p>
+                  <p className="text-xs text-slate-600">
+                    {iz.jenis} • Batas: {iz.batasKembali}
+                  </p>
+                  {iz.keterlambatanMenit ? (
+                    <p className="mt-1 text-xs font-semibold text-rose-600">
+                      Terlambat {iz.keterlambatanMenit} menit
+                    </p>
+                  ) : null}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Panel Verifikasi Gerbang 3 Metode */}
+          <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm lg:col-span-7">
+            {selectedIzin ? (
+              <div className="space-y-5">
+                <div className="flex flex-wrap items-start justify-between gap-2 border-b border-slate-100 pb-4">
+                  <div>
+                    <p className="font-mono text-xs text-slate-500">{selectedIzin.id} • NIS {selectedIzin.nis}</p>
+                    <h3 className="text-lg font-bold text-[#0B3D2E]">{selectedIzin.santriNama}</h3>
+                    <p className="mt-1 text-xs text-slate-600">{selectedIzin.alasan}</p>
+                  </div>
+                  <StatusBadge status={selectedIzin.status} />
+                </div>
+
+                {/* Ringkasan Waktu */}
+                <div className="grid grid-cols-1 gap-3 rounded-xl bg-slate-50 p-3.5 text-xs sm:grid-cols-3">
+                  <div>
+                    <p className="text-slate-500">Waktu Keluar</p>
+                    <p className="mt-0.5 font-semibold text-slate-900">{selectedIzin.waktuKeluar || 'Belum keluar'}</p>
+                  </div>
+                  <div>
+                    <p className="text-slate-500">Batas Kembali</p>
+                    <p className="mt-0.5 font-semibold text-amber-700">{selectedIzin.batasKembali}</p>
+                  </div>
+                  <div>
+                    <p className="text-slate-500">Kembali Aktual</p>
+                    <p className="mt-0.5 font-semibold text-emerald-700">
+                      {selectedIzin.waktuKembaliAktual || 'Belum kembali'}
+                    </p>
+                  </div>
+                </div>
+
+                {/* Pilihan 3 Metode Verifikasi */}
+                <div>
+                  <label className="mb-2 block text-xs font-bold uppercase tracking-wider text-slate-600">
+                    Pilih Metode Verifikasi Pos Gerbang
+                  </label>
+                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                    {[
+                      { id: 'QR Code' as const, label: 'QR Code', icon: QrCode, desc: 'Pindai Kartu Santri' },
+                      {
+                        id: 'Face Recognition (Simulasi)' as const,
+                        label: 'Face Recognition',
+                        icon: ScanFace,
+                        desc: 'Mode Simulasi Aman',
+                      },
+                      {
+                        id: 'Verifikasi Manual' as const,
+                        label: 'Verifikasi Manual',
+                        icon: ClipboardCheck,
+                        desc: 'Wajib Alasan & Petugas',
+                      },
+                    ].map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() => setVerifMethod(m.id)}
+                        className={`flex flex-col items-start rounded-xl border p-3 text-left transition ${
+                          verifMethod === m.id
+                            ? 'border-[#0B3D2E] bg-emerald-50 text-[#0B3D2E] ring-1 ring-[#0B3D2E]'
+                            : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                        }`}
+                      >
+                        <m.icon className="h-5 w-5 text-[#D4AF37]" />
+                        <span className="mt-2 text-xs font-bold">{m.label}</span>
+                        <span className="text-[11px] text-slate-500">{m.desc}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Konten Dinamis Berdasarkan Metode */}
+                {verifMethod === 'QR Code' && (
+                  <div className="rounded-xl border border-emerald-200 bg-emerald-50/40 p-4">
+                    <p className="text-xs font-bold text-[#0B3D2E]">Pemindaian QR Code Kartu Santri</p>
+                    <p className="mt-1 text-xs text-slate-600">
+                      Arahkan QR kartu santri ke scanner atau masukkan kode NIS ({selectedIzin.nis}) untuk simulasi.
+                    </p>
+                    <input
+                      type="text"
+                      value={qrInput}
+                      onChange={(e) => setQrInput(e.target.value)}
+                      placeholder={`Masukkan NIS ${selectedIzin.nis} atau klik proses langsung`}
+                      className="mt-2.5 w-full rounded-lg border border-emerald-300 bg-white px-3 py-2 font-mono text-xs focus:border-[#0B3D2E] focus:outline-none"
+                    />
+                  </div>
+                )}
+
+                {verifMethod === 'Face Recognition (Simulasi)' && (
+                  <div className="rounded-xl border border-amber-300 bg-amber-50/70 p-4">
+                    <div className="flex items-start gap-2.5">
+                      <Info className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+                      <div className="text-xs text-amber-900">
+                        <p className="font-bold">Mode Simulasi Biometrik (Kamera Dinonaktifkan)</p>
+                        <p className="mt-1 leading-relaxed">
+                          Sesuai kebijakan keamanan & privasi pesantren, pengenalan wajah sungguhan tidak diaktifkan
+                          sebelum persetujuan tertulis wali santri dan audit keamanan data selesai. Jika wajah tidak
+                          dapat dipindai di lapangan, gunakan <strong>Verifikasi Manual</strong>.
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {verifMethod === 'Verifikasi Manual' && (
+                  <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-4">
+                    <p className="text-xs font-bold text-[#0B3D2E]">
+                      Verifikasi Manual Petugas (Fallback jika QR Hilang / Wajah Gagal Pindai)
+                    </p>
+                    <div>
+                      <label className="mb-1 block text-xs font-semibold text-slate-700">Alasan Verifikasi Manual *</label>
+                      <input
+                        type="text"
+                        value={alasanManual}
+                        onChange={(e) => setAlasanManual(e.target.value)}
+                        placeholder="Contoh: Kartu QR hilang / kondisi pencahayaan redup, identitas wali dicocokkan"
+                        className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs focus:border-[#0B3D2E] focus:outline-none"
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {/* Identitas Petugas */}
+                <div>
+                  <label className="mb-1 block text-xs font-semibold text-slate-700">Identitas Petugas Gerbang</label>
+                  <input
+                    type="text"
+                    value={petugasNama}
+                    onChange={(e) => setPetugasNama(e.target.value)}
+                    className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs focus:border-[#0B3D2E] focus:outline-none"
+                  />
+                </div>
+
+                {/* Tombol Aksi Gerbang */}
+                <div className="flex flex-wrap gap-2.5 pt-1">
+                  {selectedIzin.status === 'Menunggu' && (
+                    <>
+                      <button
+                        onClick={() => handleGateAction('keluar')}
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-[#0B3D2E] px-4 py-2.5 text-xs font-semibold text-white hover:bg-emerald-900"
+                      >
+                        <CheckCircle2 className="h-4 w-4 text-[#E5C158]" /> Verifikasi & Catat Keluar
+                      </button>
+                      <button
+                        onClick={() => handleGateAction('tolak')}
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs font-semibold text-rose-700 hover:bg-rose-100"
+                      >
+                        <XCircle className="h-4 w-4" /> Tolak Izin
+                      </button>
+                    </>
+                  )}
+                  {selectedIzin.status === 'Sedang Keluar' && (
+                    <button
+                      onClick={() => handleGateAction('kembali')}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-700 px-4 py-2.5 text-xs font-semibold text-white hover:bg-emerald-800"
+                    >
+                      <Clock className="h-4 w-4 text-[#F3D578]" /> Verifikasi & Catat Kembali ke Pondok
+                    </button>
+                  )}
+                  {(selectedIzin.status === 'Kembali Tepat Waktu' ||
+                    selectedIzin.status === 'Terlambat' ||
+                    selectedIzin.status === 'Ditolak') && (
+                    <p className="text-xs font-medium text-slate-500">
+                      Transaksi perizinan ini sudah selesai dan tersimpan permanen di Audit Log.
+                    </p>
+                  )}
+                </div>
+              </div>
+            ) : null}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (activeTab === 'keuangan') {
+    return (
+      <div className="space-y-4">
+        <h2 className="text-xl font-bold text-[#0B3D2E]">Pengelolaan Keuangan & Verifikasi Syahriah</h2>
+        <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-sm">
+              <thead className="bg-emerald-50/70 text-xs uppercase text-[#0B3D2E]">
+                <tr>
+                  <th className="px-4 py-3">Invoice</th>
+                  <th className="px-4 py-3">Santri</th>
+                  <th className="px-4 py-3">Periode</th>
+                  <th className="px-4 py-3">Nominal</th>
+                  <th className="px-4 py-3">Status</th>
+                  <th className="px-4 py-3">Aksi</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {tagihanList.map((t) => (
+                  <tr key={t.id}>
+                    <td className="px-4 py-3 font-mono text-xs font-semibold text-slate-600">{t.id}</td>
+                    <td className="px-4 py-3 font-semibold text-slate-900">{t.santriNama}</td>
+                    <td className="px-4 py-3 text-slate-600">{t.bulan}</td>
+                    <td className="px-4 py-3 font-bold text-[#0B3D2E]">{formatRupiah(t.nominal)}</td>
+                    <td className="px-4 py-3">
+                      <StatusBadge status={t.status} />
+                    </td>
+                    <td className="px-4 py-3">
+                      {t.status !== 'Lunas' ? (
+                        <button
+                          onClick={() => updateTagihanStatus(t.id, 'Lunas')}
+                          className="rounded-lg bg-[#0B3D2E] px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-900"
+                        >
+                          Sahkan Lunas
+                        </button>
+                      ) : (
+                        <span className="text-xs text-emerald-700">Terverifikasi</span>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (activeTab === 'pengumuman') {
+    return (
+      <div className="space-y-6">
+        <h2 className="text-xl font-bold text-[#0B3D2E]">Publikasi Pengumuman Pesantren</h2>
+        <form onSubmit={handleCreateAnnouncement} className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <input
+              type="text"
+              value={judulInfo}
+              onChange={(e) => setJudulInfo(e.target.value)}
+              placeholder="Judul pengumuman..."
+              className="rounded-xl border border-slate-300 px-3 py-2 text-sm focus:border-[#0B3D2E] focus:outline-none sm:col-span-2"
+            />
+            <select
+              value={kategoriInfo}
+              onChange={(e) => setKategoriInfo(e.target.value as Pengumuman['kategori'])}
+              className="rounded-xl border border-slate-300 px-3 py-2 text-sm focus:border-[#0B3D2E] focus:outline-none"
+            >
+              <option value="Umum">Umum</option>
+              <option value="Akademik">Akademik</option>
+              <option value="Keamanan">Keamanan</option>
+              <option value="Keuangan">Keuangan</option>
+            </select>
+          </div>
+          <textarea
+            rows={3}
+            value={isiInfo}
+            onChange={(e) => setIsiInfo(e.target.value)}
+            placeholder="Tulis isi pengumuman yang akan langsung tampil di portal Wali Santri dan Santri..."
+            className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm focus:border-[#0B3D2E] focus:outline-none"
+          />
+          <button
+            type="submit"
+            className="inline-flex items-center gap-1.5 rounded-xl bg-[#0B3D2E] px-5 py-2.5 text-sm font-semibold text-white hover:bg-emerald-900"
+          >
+            <Plus className="h-4 w-4 text-[#E5C158]" /> Terbitkan Pengumuman
+          </button>
+        </form>
+
+        <div className="space-y-3">
+          {pengumumanList.map((p) => (
+            <div key={p.id} className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+              <div className="flex items-center justify-between text-xs text-slate-500">
+                <span className="font-semibold text-emerald-800">{p.kategori}</span>
+                <span>{p.tanggal}</span>
+              </div>
+              <h3 className="mt-1 font-bold text-slate-900">{p.judul}</h3>
+              <p className="mt-1 text-xs text-slate-600">{p.isi}</p>
+            </div>
+          ))}
+        </div>
+      </div>
+    );
+  }
+
+  // Dashboard Operasional Pengurus
+  return (
+    <div className="space-y-6">
+      <div className="rounded-2xl bg-[#0B3D2E] p-6 text-white">
+        <p className="text-xs font-semibold uppercase tracking-widest text-[#E5C158]">Portal Pengurus Pesantren</p>
+        <h2 className="mt-1 text-2xl font-bold">Pusat Operasional, Keamanan & Administrasi</h2>
+        <p className="mt-1 text-sm text-emerald-100">
+          Kelola antrean perizinan gerbang, data santri baru, tagihan syahriah, dan pengumuman resmi.
+        </p>
+      </div>
+
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+        <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+          <p className="text-xs font-semibold text-slate-500">Izin Menunggu Persetujuan</p>
+          <p className="mt-2 text-3xl font-bold text-amber-600">
+            {izinList.filter((i) => i.status === 'Menunggu').length}
+          </p>
+          <p className="mt-1 text-xs text-slate-500">Siap diproses di menu Keamanan & Perizinan</p>
+        </div>
+        <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+          <p className="text-xs font-semibold text-slate-500">Santri Sedang di Luar</p>
+          <p className="mt-2 text-3xl font-bold text-[#0B3D2E]">
+            {izinList.filter((i) => i.status === 'Sedang Keluar').length}
+          </p>
+          <p className="mt-1 text-xs text-slate-500">Terpantau batas waktu kembali</p>
+        </div>
+        <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+          <p className="text-xs font-semibold text-slate-500">Pembayaran Perlu Verifikasi</p>
+          <p className="mt-2 text-3xl font-bold text-blue-700">
+            {tagihanList.filter((t) => t.status === 'Menunggu Verifikasi').length}
+          </p>
+          <p className="mt-1 text-xs text-slate-500">Konfirmasi transfer dari wali santri</p>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+/* ============================================================================
+ * 11. MODUL 5: ASATIDZ
+ * ============================================================================ */
+
+const AsatidzView: React.FC = () => {
+  const {
+    activeTab,
+    santriList,
+    absensiList,
+    updateAbsensi,
+    nilaiList,
+    addNilai,
+    hafalanList,
+    addHafalan,
+    notify,
+  } = usePortal();
+
+  // State Input Nilai
+  const [nilaiSantriId, setNilaiSantriId] = useState(santriList[0]?.id || 's1');
+  const [mapel, setMapel] = useState('Fiqih (Fathul Qarib)');
+  const [tugas, setTugas] = useState(90);
+  const [ujian, setUjian] = useState(92);
+
+  // State Input Hafalan
+  const [hafSantriId, setHafSantriId] = useState(santriList[0]?.id || 's1');
+  const [hafSurat, setHafSurat] = useState('');
+  const [hafAyat, setHafAyat] = useState('');
+  const [hafJuz, setHafJuz] = useState(12);
+  const [hafPredikat, setHafPredikat] = useState<HafalanRecord['predikat']>('Mumtaz');
+  const [hafCatatan, setHafCatatan] = useState('');
+
+  const handleSaveNilai = (e: React.FormEvent) => {
+    e.preventDefault();
+    const s = santriList.find((item) => item.id === nilaiSantriId);
+    if (!s) return;
+    addNilai({
+      santriId: s.id,
+      santriNama: s.nama,
+      mapel,
+      kategori: 'Diniyah',
+      nilaiTugas: Number(tugas),
+      nilaiUjian: Number(ujian),
+      semester: 'Ganjil 2026/2027',
+    });
+  };
+
+  const handleSaveHafalan = (e: React.FormEvent) => {
+    e.preventDefault();
+    const s = santriList.find((item) => item.id === hafSantriId);
+    if (!s || !hafSurat.trim() || !hafAyat.trim()) {
+      notify('Lengkapi data surat dan ayat hafalan santri.', 'warning');
+      return;
+    }
+    addHafalan({
+      santriId: s.id,
+      santriNama: s.nama,
+      tanggal: '2026-12-01',
+      surat: hafSurat.trim(),
+      ayat: hafAyat.trim(),
+      juz: Number(hafJuz),
+      predikat: hafPredikat,
+      ustadz: 'Ust. Abdurrahman, Lc.',
+      catatan: hafCatatan.trim() || 'Lancar dan sesuai kaidah tajwid.',
+    });
+    setHafSurat('');
+    setHafAyat('');
+    setHafCatatan('');
+  };
+
+  if (activeTab === 'absensi') {
+    return (
+      <div className="space-y-4">
+        <div>
+          <h2 className="text-xl font-bold text-[#0B3D2E]">Absensi Harian Santri (01 Desember 2026)</h2>
+          <p className="text-sm text-slate-600">Klik tombol status untuk memperbarui kehadiran santri di kelas.</p>
+        </div>
+        <div className="space-y-3">
+          {absensiList.map((a) => (
+            <div key={a.id} className="flex flex-col justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:flex-row sm:items-center">
+              <div>
+                <p className="font-bold text-slate-900">{a.santriNama}</p>
+                <p className="text-xs text-slate-500">Kelas {a.kelas}</p>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {(['Hadir', 'Izin', 'Sakit', 'Alpha'] as AbsensiRecord['status'][]).map((st) => (
+                  <button
+                    key={st}
+                    onClick={() => updateAbsensi(a.santriId, st)}
+                    className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                      a.status === st
+                        ? 'bg-[#0B3D2E] text-[#F3D578] shadow-sm'
+                        : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                    }`}
+                  >
+                    {st}
+                  </button>
+                ))}
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+    );
+  }
+
+  if (activeTab === 'nilai') {
+    return (
+      <div className="space-y-6">
+        <h2 className="text-xl font-bold text-[#0B3D2E]">Input Nilai Pembelajaran</h2>
+        <form onSubmit={handleSaveNilai} className="grid grid-cols-1 gap-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:grid-cols-2 lg:grid-cols-5">
+          <select
+            value={nilaiSantriId}
+            onChange={(e) => setNilaiSantriId(e.target.value)}
+            className="rounded-xl border border-slate-300 px-3 py-2 text-sm focus:border-[#0B3D2E] focus:outline-none"
+          >
+            {santriList.map((s) => (
+              <option key={s.id} value={s.id}>
+                {s.nama}
+              </option>
+            ))}
+          </select>
+          <input
+            type="text"
+            value={mapel}
+            onChange={(e) => setMapel(e.target.value)}
+            className="rounded-xl border border-slate-300 px-3 py-2 text-sm focus:border-[#0B3D2E] focus:outline-none"
+          />
+          <input
+            type="number"
+            min={0}
+            max={100}
+            value={tugas}
+            onChange={(e) => setTugas(Number(e.target.value))}
+            placeholder="Nilai Tugas"
+            className="rounded-xl border border-slate-300 px-3 py-2 text-sm focus:border-[#0B3D2E] focus:outline-none"
+          />
+          <input
+            type="number"
+            min={0}
+            max={100}
+            value={ujian}
+            onChange={(e) => setUjian(Number(e.target.value))}
+            placeholder="Nilai Ujian"
+            className="rounded-xl border border-slate-300 px-3 py-2 text-sm focus:border-[#0B3D2E] focus:outline-none"
+          />
+          <button
+            type="submit"
+            className="rounded-xl bg-[#0B3D2E] px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-900"
+          >
+            Simpan Nilai
+          </button>
+        </form>
+
+        <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-sm">
+              <thead className="bg-emerald-50/70 text-xs uppercase text-[#0B3D2E]">
+                <tr>
+                  <th className="px-4 py-3">Santri</th>
+                  <th className="px-4 py-3">Mata Pelajaran</th>
+                  <th className="px-4 py-3">Tugas</th>
+                  <th className="px-4 py-3">Ujian</th>
+                  <th className="px-4 py-3">Akhir</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {nilaiList.map((n) => (
+                  <tr key={n.id}>
+                    <td className="px-4 py-3 font-semibold text-slate-900">{n.santriNama}</td>
+                    <td className="px-4 py-3 text-slate-600">{n.mapel}</td>
+                    <td className="px-4 py-3 text-slate-600">{n.nilaiTugas}</td>
+                    <td className="px-4 py-3 text-slate-600">{n.nilaiUjian}</td>
+                    <td className="px-4 py-3 font-bold text-[#0B3D2E]">{n.nilaiAkhir}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (activeTab === 'hafalan') {
+    return (
+      <div className="space-y-6">
+        <h2 className="text-xl font-bold text-[#0B3D2E]">Manajemen Setoran Tahfidz Al-Qur’an</h2>
+        <form onSubmit={handleSaveHafalan} className="grid grid-cols-1 gap-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:grid-cols-2 lg:grid-cols-3">
+          <select
+            value={hafSantriId}
+            onChange={(e) => setHafSantriId(e.target.value)}
+            className="rounded-xl border border-slate-300 px-3 py-2 text-sm focus:border-[#0B3D2E] focus:outline-none"
+          >
+            {santriList.map((s) => (
+              <option key={s.id} value={s.id}>
+                {s.nama}
+              </option>
+            ))}
+          </select>
+          <input
+            type="text"
+            value={hafSurat}
+            onChange={(e) => setHafSurat(e.target.value)}
+            placeholder="Surat (mis. QS. Al-Mulk)"
+            className="rounded-xl border border-slate-300 px-3 py-2 text-sm focus:border-[#0B3D2E] focus:outline-none"
+          />
+          <input
+            type="text"
+            value={hafAyat}
+            onChange={(e) => setHafAyat(e.target.value)}
+            placeholder="Ayat (mis. 1 - 15)"
+            className="rounded-xl border border-slate-300 px-3 py-2 text-sm focus:border-[#0B3D2E] focus:outline-none"
+          />
+          <input
+            type="number"
+            min={1}
+            max={30}
+            value={hafJuz}
+            onChange={(e) => setHafJuz(Number(e.target.value))}
+            placeholder="Juz"
+            className="rounded-xl border border-slate-300 px-3 py-2 text-sm focus:border-[#0B3D2E] focus:outline-none"
+          />
+          <select
+            value={hafPredikat}
+            onChange={(e) => setHafPredikat(e.target.value as HafalanRecord['predikat'])}
+            className="rounded-xl border border-slate-300 px-3 py-2 text-sm focus:border-[#0B3D2E] focus:outline-none"
+          >
+            <option value="Mumtaz">Mumtaz</option>
+            <option value="Jayyid Jiddan">Jayyid Jiddan</option>
+            <option value="Jayyid">Jayyid</option>
+            <option value="Perlu Murajaah">Perlu Murajaah</option>
+          </select>
+          <input
+            type="text"
+            value={hafCatatan}
+            onChange={(e) => setHafCatatan(e.target.value)}
+            placeholder="Catatan tajwid / kelancaran"
+            className="rounded-xl border border-slate-300 px-3 py-2 text-sm focus:border-[#0B3D2E] focus:outline-none"
+          />
+          <button
+            type="submit"
+            className="rounded-xl bg-[#0B3D2E] py-2.5 text-sm font-semibold text-white hover:bg-emerald-900 sm:col-span-2 lg:col-span-3"
+          >
+            Catat Setoran Hafalan (Tersinkron ke Portal Wali & Santri)
+          </button>
+        </form>
+
+        <div className="space-y-3">
+          {hafalanList.map((h) => (
+            <div key={h.id} className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="font-bold text-[#0B3D2E]">
+                  {h.santriNama} — {h.surat} ({h.ayat}) • Juz {h.juz}
+                </p>
+                <StatusBadge status={h.predikat} />
+              </div>
+              <p className="mt-1 text-xs text-slate-600">{h.catatan}</p>
+            </div>
+          ))}
+        </div>
+      </div>
+    );
+  }
+
+  if (activeTab === 'laporan') {
+    return (
+      <div className="space-y-4">
+        <h2 className="text-xl font-bold text-[#0B3D2E]">Laporan Pembelajaran & Halaqah</h2>
+        <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
+          <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
+            <div>
+              <h3 className="font-bold text-slate-900">Rekapitulasi Kelas 2 Aliyah A & Halaqah Tahfidz</h3>
+              <p className="mt-1 text-sm text-slate-600">
+                Total setoran tercatat: {hafalanList.length} sesi • Nilai terinput: {nilaiList.length} entri • Kehadiran
+                hari ini: {absensiList.filter((a) => a.status === 'Hadir').length}/{absensiList.length} santri.
+              </p>
+            </div>
+            <button
+              onClick={() => notify('Laporan pembelajaran berhasil dikirim ke Dewan Pengasuh (Simulasi).', 'success')}
+              className="rounded-xl bg-[#0B3D2E] px-4 py-2.5 text-xs font-semibold text-white hover:bg-emerald-900"
+            >
+              Kirim Laporan ke Pengasuh
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // Dashboard Asatidz
+  return (
+    <div className="space-y-6">
+      <div className="rounded-2xl bg-[#0B3D2E] p-6 text-white">
+        <p className="text-xs font-semibold uppercase tracking-widest text-[#E5C158]">Portal Asatidz & Musyrif</p>
+        <h2 className="mt-1 text-2xl font-bold">Assalamu’alaikum, Ust. Abdurrahman, Lc.</h2>
+        <p className="mt-1 text-sm text-emerald-100">
+          Jadwal mengajar hari ini: Halaqah Tahfidz Pagi, Fiqih Kelas 2 Aliyah A, dan Kajian Kitab Sore.
+        </p>
+      </div>
+
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+        <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+          <p className="text-xs text-slate-500">Santri Binaan</p>
+          <p className="mt-2 text-3xl font-bold text-[#0B3D2E]">{santriList.length}</p>
+        </div>
+        <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+          <p className="text-xs text-slate-500">Hadir Hari Ini</p>
+          <p className="mt-2 text-3xl font-bold text-emerald-700">
+            {absensiList.filter((a) => a.status === 'Hadir').length}
+          </p>
+        </div>
+        <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+          <p className="text-xs text-slate-500">Setoran Tercatat</p>
+          <p className="mt-2 text-3xl font-bold text-amber-600">{hafalanList.length}</p>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+/* ============================================================================
+ * 12. LAYOUT UTAMA RESPONSIF (SIDEBAR HIJAU TUA + KONTEN PUTIH + AKSEN EMAS)
+ * ============================================================================ */
+
+const MainPortalShell: React.FC = () => {
+  const { role, setRole, activeTab, setActiveTab, notify } = usePortal();
+  const [mobileOpen, setMobileOpen] = useState(false);
+
+  if (!role) return <PortalSelectionScreen />;
+
+  const config = ROLE_CONFIGS[role];
+
+  const renderRoleContent = () => {
+    switch (role) {
+      case 'pengasuh':
+        return <PengasuhView />;
+      case 'wali':
+        return <WaliView />;
+      case 'santri':
+        return <SantriView />;
+      case 'pengurus':
+        return <PengurusView />;
+      case 'asatidz':
+        return <AsatidzView />;
+      default:
+        return null;
+    }
+  };
+
+  const handleQuickSwitch = (newRole: RoleId) => {
+    setRole(newRole);
+    setActiveTab('dashboard');
+    setMobileOpen(false);
+    notify(`Beralih ke portal ${ROLE_CONFIGS[newRole].label}`, 'info');
+  };
+
+  const SidebarContent = (
+    <div className="relative flex h-full flex-col overflow-hidden bg-[#0B3D2E] text-white">
+      <IslamicGeometricPattern opacity={0.07} color="#D4AF37" />
+      <div className="relative z-10 flex h-full flex-col">
+        {/* Brand */}
+        <div className="flex items-center justify-between border-b border-[#D4AF37]/20 px-5 py-5">
+          <div className="flex items-center gap-3">
+            <AlHikamLogo size="sm" />
+            <div>
+              <p className="text-xs font-bold leading-tight tracking-wide text-white">AL-HIKAM</p>
+              <p className="text-[10px] font-medium uppercase tracking-widest text-[#E5C158]">Kemayoran</p>
+            </div>
+          </div>
+          <button
+            onClick={() => setMobileOpen(false)}
+            className="rounded-lg p-1.5 text-emerald-200 hover:bg-emerald-900 lg:hidden"
+            aria-label="Tutup menu"
+          >
+            <X className="h-5 w-5" />
+          </button>
+        </div>
+
+        {/* Role Badge */}
+        <div className="mx-4 mt-4 rounded-xl border border-[#D4AF37]/30 bg-emerald-950/60 p-3">
+          <p className="text-[10px] font-semibold uppercase tracking-wider text-[#E5C158]">{config.label}</p>
+          <p className="mt-0.5 truncate text-xs font-bold text-white">{config.userName}</p>
+          <p className="truncate text-[11px] text-emerald-200/80">{config.userTitle}</p>
+        </div>
+
+        {/* Navigation */}
+        <nav className="mt-5 flex-1 space-y-1 overflow-y-auto px-3">
+          {config.menus.map((m) => {
+            const Icon = m.icon;
+            const isActive = activeTab === m.id;
+            return (
+              <button
+                key={m.id}
+                onClick={() => {
+                  setActiveTab(m.id);
+                  setMobileOpen(false);
+                }}
+                className={`flex w-full items-center gap-3 rounded-xl px-3.5 py-2.5 text-left text-sm font-medium transition ${
+                  isActive
+                    ? 'bg-gradient-to-r from-[#D4AF37] to-[#E5C158] font-bold text-[#072B20] shadow-sm'
+                    : 'text-emerald-100/90 hover:bg-emerald-900/70 hover:text-white'
+                }`}
+              >
+                <Icon className={`h-4 w-4 shrink-0 ${isActive ? 'text-[#072B20]' : 'text-[#E5C158]'}`} />
+                <span>{m.label}</span>
+              </button>
+            );
+          })}
+        </nav>
+
+        {/* Role Switcher Cepat untuk Demo Multi-Peran */}
+        <div className="border-t border-[#D4AF37]/20 p-4">
+          <label className="mb-1.5 flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-emerald-200">
+            <Layers className="h-3 w-3 text-[#E5C158]" /> Pindah Portal (Demo RBAC)
+          </label>
+          <select
+            value={role}
+            onChange={(e) => handleQuickSwitch(e.target.value as RoleId)}
+            className="w-full rounded-xl border border-emerald-700 bg-emerald-950 px-3 py-2 text-xs font-medium text-white focus:border-[#D4AF37] focus:outline-none"
+          >
+            {(Object.values(ROLE_CONFIGS) as RoleConfig[]).map((r) => (
+              <option key={r.id} value={r.id}>
+                {r.label}
+              </option>
+            ))}
+          </select>
+
+          <button
+            onClick={() => setRole(null)}
+            className="mt-2.5 flex w-full items-center justify-center gap-2 rounded-xl border border-emerald-700/80 py-2 text-xs font-semibold text-emerald-100 hover:bg-emerald-900"
+          >
+            <LogOut className="h-3.5 w-3.5 text-[#E5C158]" /> Keluar ke Beranda Portal
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="flex min-h-screen bg-slate-50 text-slate-900">
+      {/* Desktop Sidebar */}
+      <aside className="hidden w-72 shrink-0 lg:block">
+        <div className="sticky top-0 h-screen">{SidebarContent}</div>
+      </aside>
+
+      {/* Mobile Drawer */}
+      {mobileOpen && (
+        <div className="fixed inset-0 z-50 flex lg:hidden">
+          <div className="fixed inset-0 bg-black/50 backdrop-blur-xs" onClick={() => setMobileOpen(false)} />
+          <div className="relative z-10 w-72 max-w-[85vw]">{SidebarContent}</div>
+        </div>
+      )}
+
+      {/* Main Content */}
+      <div className="flex min-w-0 flex-1 flex-col">
+        {/* Topbar */}
+        <header className="sticky top-0 z-30 flex items-center justify-between border-b border-slate-200 bg-white/95 px-4 py-3 backdrop-blur-sm sm:px-6">
+          <div className="flex items-center gap-3">
+            <button
+              onClick={() => setMobileOpen(true)}
+              className="rounded-xl border border-slate-200 p-2 text-[#0B3D2E] hover:bg-emerald-50 lg:hidden"
+              aria-label="Buka menu navigasi"
+            >
+              <Menu className="h-5 w-5" />
+            </button>
+            <div>
+              <h1 className="text-sm font-bold text-[#0B3D2E] sm:text-base">
+                PORTAL PESANTREN AL-HIKAM KEMAYORAN
+              </h1>
+              <p className="text-[11px] text-slate-500">
+                Hak Akses Aktif: <span className="font-semibold text-emerald-700">{config.label}</span>
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <span className="hidden rounded-full border border-emerald-200 bg-emerald-50 px-3 py-1 text-xs font-semibold text-emerald-800 sm:inline-flex">
+              Data Simulasi
+            </span>
+          </div>
+        </header>
+
+        {/* Page Content */}
+        <main className="mx-auto w-full max-w-6xl flex-1 p-4 sm:p-6 lg:p-8">{renderRoleContent()}</main>
+      </div>
+    </div>
+  );
+};
+
+/* ============================================================================
+ * 13. ROOT APP COMPONENT + PROVIDER + TOAST
+ * ============================================================================ */
+
+export default function App() {
+  const [role, setRole] = useState<RoleId | null>(null);
+  const [activeTab, setActiveTab] = useState<string>('dashboard');
+  const [santriList, setSantriList] = useState<Santri[]>(INITIAL_SANTRI);
+  const [izinList, setIzinList] = useState<IzinRecord[]>(INITIAL_IZIN);
+  const [hafalanList, setHafalanList] = useState<HafalanRecord[]>(INITIAL_HAFALAN);
+  const [nilaiList, setNilaiList] = useState<NilaiRecord[]>(INITIAL_NILAI);
+  const [absensiList, setAbsensiList] = useState<AbsensiRecord[]>(INITIAL_ABSENSI);
+  const [tagihanList, setTagihanList] = useState<TagihanRecord[]>(INITIAL_TAGIHAN);
+  const [pengumumanList, setPengumumanList] = useState<Pengumuman[]>(INITIAL_PENGUMUMAN);
+  const [kebijakanList, setKebijakanList] = useState<KebijakanItem[]>(INITIAL_KEBIJAKAN);
+  const [customLogoUrl, setCustomLogoUrl] = useState<string | null>(null);
+  const [logoModalOpen, setLogoModalOpen] = useState(false);
+  const [toasts, setToasts] = useState<ToastMessage[]>([]);
+
+  const notify = (text: string, type: ToastMessage['type'] = 'info') => {
+    const id = Date.now() + Math.random();
+    setToasts((prev) => [...prev, { id, type, text }]);
+    setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 3800);
+  };
+
+  const addSantri = (s: Omit<Santri, 'id'>) => {
+    const newId = `s${Date.now()}`;
+    setSantriList((prev) => [{ ...s, id: newId }, ...prev]);
+    setAbsensiList((prev) => [
+      { id: `a${Date.now()}`, santriId: newId, santriNama: s.nama, kelas: s.kelas, tanggal: '2026-12-01', status: 'Hadir' },
+      ...prev,
+    ]);
+    notify(`Santri baru ${s.nama} berhasil didaftarkan.`, 'success');
+  };
+
+  const createIzinRequest = (req: {
+    santriId: string;
+    jenis: IzinRecord['jenis'];
+    alasan: string;
+    batasKembali: string;
+  }) => {
+    const s = santriList.find((item) => item.id === req.santriId);
+    if (!s) return;
+    const newIzin: IzinRecord = {
+      id: `IZN-2026-00${izinList.length + 1}`,
+      santriId: s.id,
+      santriNama: s.nama,
+      nis: s.nis,
+      jenis: req.jenis,
+      alasan: req.alasan,
+      status: 'Menunggu',
+      batasKembali: req.batasKembali,
+    };
+    setIzinList((prev) => [newIzin, ...prev]);
+    notify(`Pengajuan izin ${newIzin.id} terkirim ke Pengurus & Pos Keamanan.`, 'success');
+  };
+
+  const processIzinVerification = (
+    izinId: string,
+    action: 'keluar' | 'kembali' | 'tolak',
+    metode?: 'QR Code' | 'Face Recognition (Simulasi)' | 'Verifikasi Manual',
+    petugas?: string,
+    alasanManual?: string
+  ) => {
+    const nowStr = '2026-12-01 09:35';
+    setIzinList((prev) =>
+      prev.map((iz) => {
+        if (iz.id !== izinId) return iz;
+        if (action === 'tolak') {
+          return { ...iz, status: 'Ditolak', petugasVerifikasi: petugas };
+        }
+        if (action === 'keluar') {
+          setSantriList((sl) => sl.map((s) => (s.id === iz.santriId ? { ...s, status: 'Izin Keluar' } : s)));
+          return {
+            ...iz,
+            status: 'Sedang Keluar',
+            metodeKeluar: metode,
+            waktuKeluar: nowStr,
+            petugasVerifikasi: petugas,
+            alasanManual: metode === 'Verifikasi Manual' ? alasanManual : iz.alasanManual,
+          };
+        }
+        // Aksi kembali ke pondok + cek keterlambatan sederhana
+        const isLate = nowStr > iz.batasKembali;
+        setSantriList((sl) => sl.map((s) => (s.id === iz.santriId ? { ...s, status: 'Aktif' } : s)));
+        return {
+          ...iz,
+          status: isLate ? 'Terlambat' : 'Kembali Tepat Waktu',
+          metodeKembali: metode,
+          waktuKembaliAktual: nowStr,
+          petugasVerifikasi: petugas,
+          alasanManual: metode === 'Verifikasi Manual' ? alasanManual : iz.alasanManual,
+          keterlambatanMenit: isLate ? 35 : 0,
+        };
+      })
+    );
+    notify(
+      action === 'keluar'
+        ? `Verifikasi keluar (${metode}) berhasil dicatat.`
+        : action === 'kembali'
+        ? `Verifikasi kembali (${metode}) berhasil dicatat.`
+        : 'Pengajuan izin ditolak.',
+      action === 'tolak' ? 'warning' : 'success'
+    );
+  };
+
+  const addHafalan = (h: Omit<HafalanRecord, 'id'>) => {
+    setHafalanList((prev) => [{ ...h, id: `h${Date.now()}` }, ...prev]);
+    notify(`Setoran hafalan ${h.surat} berhasil disimpan.`, 'success');
+  };
+
+  const addNilai = (n: Omit<NilaiRecord, 'id' | 'nilaiAkhir'>) => {
+    const akhir = Math.round((n.nilaiTugas + n.nilaiUjian) / 2);
+    setNilaiList((prev) => [{ ...n, id: `n${Date.now()}`, nilaiAkhir: akhir }, ...prev]);
+    notify(`Nilai ${n.mapel} untuk ${n.santriNama} tersimpan (Akhir: ${akhir}).`, 'success');
+  };
+
+  const updateAbsensi = (santriId: string, status: AbsensiRecord['status']) => {
+    setAbsensiList((prev) => prev.map((a) => (a.santriId === santriId ? { ...a, status } : a)));
+    notify(`Status kehadiran diperbarui menjadi ${status}.`, 'info');
+  };
+
+  const updateTagihanStatus = (id: string, status: TagihanRecord['status']) => {
+    setTagihanList((prev) =>
+      prev.map((t) => (t.id === id ? { ...t, status, tanggalBayar: '2026-12-01' } : t))
+    );
+    notify(`Status tagihan ${id} diperbarui menjadi ${status}.`, 'success');
+  };
+
+  const addPengumuman = (p: Omit<Pengumuman, 'id' | 'tanggal'>) => {
+    setPengumumanList((prev) => [{ ...p, id: `p${Date.now()}`, tanggal: '2026-12-01' }, ...prev]);
+    notify('Pengumuman baru berhasil diterbitkan ke seluruh portal terkait.', 'success');
+  };
+
+  const updateKebijakanStatus = (id: string, status: KebijakanItem['status']) => {
+    setKebijakanList((prev) => prev.map((k) => (k.id === id ? { ...k, status } : k)));
+  };
+
+  const handleUploadLogoFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        setCustomLogoUrl(reader.result);
+        notify('Logo pesantren berhasil dipasang ke dalam bingkai.', 'success');
+      }
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const ctxValue = useMemo(
+    () => ({
+      role,
+      setRole,
+      activeTab,
+      setActiveTab,
+      santriList,
+      addSantri,
+      izinList,
+      createIzinRequest,
+      processIzinVerification,
+      hafalanList,
+      addHafalan,
+      nilaiList,
+      addNilai,
+      absensiList,
+      updateAbsensi,
+      tagihanList,
+      updateTagihanStatus,
+      pengumumanList,
+      addPengumuman,
+      kebijakanList,
+      updateKebijakanStatus,
+      customLogoUrl,
+      setCustomLogoUrl,
+      openLogoModal: () => setLogoModalOpen(true),
+      notify,
+    }),
+    [role, activeTab, santriList, izinList, hafalanList, nilaiList, absensiList, tagihanList, pengumumanList, kebijakanList, customLogoUrl]
+  );
+
+  return (
+    <PortalContext.Provider value={ctxValue}>
+      <MainPortalShell />
+
+      {/* Jendela Popup Pemasangan Logo Manual */}
+      {logoModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
+          onClick={() => setLogoModalOpen(false)}
+        >
+          <div
+            className="w-full max-w-md overflow-hidden rounded-2xl border border-[#D4AF37]/40 bg-white shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between bg-[#0B3D2E] px-5 py-4 text-white">
+              <div className="flex items-center gap-2">
+                <ImagePlus className="h-5 w-5 text-[#E5C158]" />
+                <h3 className="text-sm font-bold">Pengaturan Logo Pesantren</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setLogoModalOpen(false)}
+                className="rounded-lg p-1 text-emerald-200 hover:bg-emerald-900 hover:text-white"
+                aria-label="Tutup popup logo"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="space-y-5 p-5">
+              {/* Pratinjau Bingkai Logo */}
+              <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-emerald-200 bg-emerald-50/40 p-5 text-center">
+                <div className="flex h-24 w-24 items-center justify-center overflow-hidden rounded-2xl border-2 border-[#D4AF37] bg-gradient-to-br from-[#0B3D2E] via-[#115E46] to-[#072B20] p-2 shadow-md">
+                  {customLogoUrl ? (
+                    <img
+                      src={customLogoUrl}
+                      alt="Pratinjau Logo Pesantren"
+                      className="h-full w-full object-contain"
+                    />
+                  ) : (
+                    <span className="text-xs font-bold text-[#E5C158]">Logo Bawaan</span>
+                  )}
+                </div>
+                <p className="mt-3 text-xs text-slate-600">
+                  Pilih file logo resmi (PNG/JPG/SVG) dari perangkat Anda agar tampil utuh di dalam bingkai.
+                </p>
+              </div>
+
+              {/* Tombol Unggah File Manual */}
+              <label className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-xl bg-[#0B3D2E] px-4 py-3 text-sm font-semibold text-white transition hover:bg-emerald-900">
+                <ImagePlus className="h-4 w-4 text-[#E5C158]" />
+                <span>Pilih File Logo dari Perangkat</span>
+                <input
+                  type="file"
+                  accept="image/*"
+                  onChange={handleUploadLogoFile}
+                  className="hidden"
+                />
+              </label>
+
+              {/* Aksi Tambahan */}
+              <div className="flex items-center justify-between gap-2 border-t border-slate-100 pt-3">
+                {customLogoUrl ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCustomLogoUrl(null);
+                      notify('Logo dikembalikan ke tampilan bawaan.', 'info');
+                    }}
+                    className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2 text-xs font-semibold text-rose-700 hover:bg-rose-100"
+                  >
+                    Kembalikan ke Bawaan
+                  </button>
+                ) : (
+                  <span className="text-xs text-slate-400">Menggunakan logo bawaan</span>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setLogoModalOpen(false)}
+                  className="rounded-xl border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                >
+                  Selesai
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Toast Notifications (Pengganti alert) */}
+      <div className="pointer-events-none fixed bottom-4 right-4 z-50 flex max-w-sm flex-col gap-2">
+        {toasts.map((t) => (
+          <div
+            key={t.id}
+            className={`pointer-events-auto flex items-center gap-2.5 rounded-xl border px-4 py-3 text-xs font-semibold shadow-lg ${
+              t.type === 'success'
+                ? 'border-emerald-300 bg-[#0B3D2E] text-white'
+                : t.type === 'warning'
+                ? 'border-amber-300 bg-amber-50 text-amber-900'
+                : 'border-slate-200 bg-white text-slate-800'
+            }`}
+          >
+            {t.type === 'success' ? (
+              <CheckCircle2 className="h-4 w-4 shrink-0 text-[#E5C158]" />
+            ) : t.type === 'warning' ? (
+              <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600" />
+            ) : (
+              <Info className="h-4 w-4 shrink-0 text-[#0B3D2E]" />
+            )}
+            <span>{t.text}</span>
+          </div>
+        ))}
+      </div>
+    </PortalContext.Provider>
+  );
+}
